@@ -653,6 +653,30 @@ app.get("/api/home", async (req, res) => {
   }
 });
 
+app.get("/api/shelf/:id", async (req, res) => {
+  try {
+    const id = String(req.params.id || "");
+    const skip = Number(req.query.skip || 0);
+    if (!tmdbProvider.enabled) return res.json({ id, items: [] });
+
+    let items = [];
+    if (id === "whats_hot") {
+      items = await tmdbProvider.getCatalog({ category: "trending_all", skip });
+    } else if (id === "popular_movies") {
+      items = await tmdbProvider.getCatalog({ type: "movie", category: "popular", skip });
+    } else if (id === "popular_series") {
+      items = await tmdbProvider.getCatalog({ type: "series", category: "popular", skip });
+    } else if (id === "upcoming_movies") {
+      items = await tmdbProvider.getCatalog({ type: "movie", category: "upcoming", skip });
+    } else if (id === "upcoming_series") {
+      items = await tmdbProvider.getCatalog({ type: "series", category: "upcoming", skip });
+    }
+    res.json({ id, skip, items });
+  } catch (err) {
+    res.status(500).json({ id: req.params.id, items: [], error: err.message });
+  }
+});
+
 app.get("/api/discover/filters", (_req, res) => {
   res.json({
     studios: Object.keys(CATALOG_STUDIOS),
