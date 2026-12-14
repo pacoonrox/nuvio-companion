@@ -60,7 +60,7 @@ function resolveUrl(base, rel) {
 export function cleanHlsPlaylist(
   playlistText,
   playlistUrl,
-  { proxyBaseUrl = "", segProxyBaseUrl = "", referer = "", origin = "" } = {}
+  { proxyBaseUrl = "", segProxyBaseUrl = "", referer = "", origin = "", proxyAllSegments = false } = {}
 ) {
   const lines = String(playlistText || "").split(/\r?\n/);
   const hasFmp4Map = lines.some((l) => l.trim().startsWith("#EXT-X-MAP:"));
@@ -73,6 +73,7 @@ export function cleanHlsPlaylist(
     const params = new URLSearchParams({ url: absUrl });
     if (referer) params.set("referer", referer);
     if (origin) params.set("origin", origin);
+    if (proxyAllSegments) params.set("cors", "1");
     const base = proxyBaseUrl.endsWith(".m3u8") ? proxyBaseUrl : `${proxyBaseUrl}/index.m3u8`;
     return `${base}?${params.toString()}`;
   };
@@ -165,9 +166,9 @@ export function cleanHlsPlaylist(
 
     if (absUrl.toLowerCase().includes(".m3u8")) {
       out.push(wrapVariant(absUrl));
-    } else if (segProxyBaseUrl && needsSegmentProxy(absUrl)) {
-      // Rewrite any non-standard/disguised segment URL (.json, .pdf, .xml, .webp, .woff, etc.)
-      // so Apple AVPlayer always receives valid video/iso.segment or video/mp2t MIME types.
+    } else if (segProxyBaseUrl && (proxyAllSegments || needsSegmentProxy(absUrl))) {
+      // Rewrite disguised segment URLs (and all segments when cors=1 for web/Tizen clients)
+      // so players always receive valid MIME types + Access-Control-Allow-Origin: *.
       out.push(wrapSegment(absUrl, hasFmp4Map ? "seg.m4s" : "seg.ts"));
     } else {
       out.push(absUrl);
@@ -211,11 +212,13 @@ export async function handleHlsProxyRequest(req, res) {
     const hostHeader = req.get("host") || "localhost:7080";
     const proxyBaseUrl = `${req.protocol}://${hostHeader}/proxy/hls`;
     const segProxyBaseUrl = `${req.protocol}://${hostHeader}/proxy/seg`;
+    const proxyAllSegments = String(req.query.cors || "") === "1";
     const cleaned = cleanHlsPlaylist(text, upstream.url || targetUrl, {
       proxyBaseUrl,
       segProxyBaseUrl,
       referer,
       origin,
+      proxyAllSegments,
     });
 
     res.setHeader("Content-Type", "application/vnd.apple.mpegurl");
