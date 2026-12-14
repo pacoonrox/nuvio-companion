@@ -602,8 +602,28 @@ app.get("/api/profiles/avatars", async (req, res) => {
   }
 });
 
-app.get("/api/profiles", (_req, res) => {
-  res.json({ profiles: db.listProfiles() });
+const DAVE_TV_IPS = new Set(["192.168.1.252"]);
+const MOM_ONLY_TV_IPS = new Set(["192.168.1.230"]);
+
+function filterProfilesForClient(req, list) {
+  const ip = String(req.headers["x-forwarded-for"] || req.socket?.remoteAddress || "")
+    .replace(/^::ffff:/, "")
+    .split(",")[0]
+    .trim();
+  const deviceHint = String(req.query?.device || "").trim().toLowerCase();
+
+  if (DAVE_TV_IPS.has(ip) || deviceHint === "dave") {
+    return list.filter((p) => String(p.name || "").trim().toLowerCase() !== "mom");
+  }
+  if (MOM_ONLY_TV_IPS.has(ip) || deviceHint === "samsung" || deviceHint === "mom") {
+    return list.filter((p) => p.id !== "default" && String(p.name || "").trim().toLowerCase() !== "david");
+  }
+  return list;
+}
+
+app.get("/api/profiles", (req, res) => {
+  const filtered = filterProfilesForClient(req, db.listProfiles());
+  res.json({ profiles: filtered });
 });
 
 app.post("/api/profiles", (req, res) => {
