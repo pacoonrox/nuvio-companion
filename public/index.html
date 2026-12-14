@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Nuvio Companion</title>
+  <title>Cineby</title>
   <style>
     :root {
       --bg: #08090d;
@@ -504,7 +504,7 @@
     <nav class="topbar">
       <div class="brand">
         <span class="brand-dot"></span>
-        <span>Nuvio Companion</span>
+        <span>Cineby</span>
       </div>
 
       <div class="pill-tabs" role="tablist">
@@ -523,7 +523,7 @@
     </nav>
 
     <div class="hero-content" id="heroContent">
-      <div class="hero-kicker" id="heroKicker">Nuvio Companion</div>
+      <div class="hero-kicker" id="heroKicker">Cineby</div>
       <h1 class="hero-title" id="heroTitle">Ready for Catalog &amp; Providers</h1>
       <div class="hero-meta" id="heroMeta"></div>
       <p class="hero-desc" id="heroDesc">Standalone Apple TV companion backend with cross-device heartbeat sync and automatic domain failover. Configure TMDB_API_KEY for standalone movie &amp; TV catalogs.</p>
@@ -576,8 +576,8 @@
       <div class="glass-panel">
         <div class="status-row">
           <div>
-            <strong>NuvioTVOS Addon URL</strong><br/>
-            <span class="shelf-sub">Add this in NuvioTVOS → Settings → Addons</span>
+            <strong>Cineby tvOS Companion URL</strong><br/>
+            <span class="shelf-sub">Pre-seeded automatically in Cineby for Apple TV</span>
           </div>
           <div style="display:flex;gap:0.6rem;align-items:center;flex-wrap:wrap;">
             <code class="url-chip" id="manifestUrlChip"></code>
@@ -646,7 +646,7 @@
 
     function copyManifest() {
       navigator.clipboard.writeText(manifestUrl);
-      showToast("Copied NuvioTVOS Addon URL");
+      showToast("Copied Cineby Companion URL");
     }
 
     function setHero(item) {

@@ -90,9 +90,9 @@ app.get("/manifest.json", (_req, res) => {
   res.json({
     id: "io.pacoonrox.nuvio.companion",
     version: "0.1.0",
-    name: "Nuvio Companion",
+    name: "Cineby",
     description:
-      "Standalone Seerr-style catalog, cross-Apple-TV watch progress sync, and domain-resilient provider framework.",
+      "Cineby standalone catalog, cross-Apple-TV resume sync, and rotating stream engine.",
     resources: ["catalog", "meta", "stream"],
     types: ["movie", "series"],
     idPrefixes: ["tmdb:", "tt"],
