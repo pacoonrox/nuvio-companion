@@ -6,7 +6,7 @@ import crypto from "node:crypto";
 const tsTokenStore = new Map();
 const initBufCache = new Map();
 const tsRemuxCache = new Map(); // tokenId -> { promise: Promise<Buffer>, ts: number }
-const MAX_REMUX_CACHE = 6;
+const MAX_REMUX_CACHE = 10;
 
 function putTsToken(entry) {
   if (tsTokenStore.size > 6000) {
@@ -123,11 +123,11 @@ export function cleanHlsPlaylist(
   const tsSegmentIds = [];
   const wrapTsSegment = (absUrl) => {
     const id = putTsToken({ kind: "seg", initUrl: fmp4InitUrl, url: absUrl, referer, origin, nextIds: [] });
-    // Link previous 2 segments to this one for 2-segment lookahead pre-remuxing!
-    const prev1 = tsSegmentIds[tsSegmentIds.length - 1];
-    const prev2 = tsSegmentIds[tsSegmentIds.length - 2];
-    if (prev1 && tsTokenStore.has(prev1)) tsTokenStore.get(prev1).nextIds.push(id);
-    if (prev2 && tsTokenStore.has(prev2)) tsTokenStore.get(prev2).nextIds.push(id);
+    // Link previous 3 segments to this one for 3-segment lookahead pre-remuxing!
+    for (let k = 1; k <= 3; k++) {
+      const prev = tsSegmentIds[tsSegmentIds.length - k];
+      if (prev && tsTokenStore.has(prev)) tsTokenStore.get(prev).nextIds.push(id);
+    }
     tsSegmentIds.push(id);
     return `${tsProxyBaseUrl}/${id}.ts`;
   };
@@ -456,9 +456,9 @@ export async function handleTsRemuxSegmentRequest(req, res) {
     return res.status(410).end();
   }
 
-  // Kick off background lookahead pre-remux for the next 2 segments immediately!
+  // Kick off background lookahead pre-remux for the next 3 segments immediately!
   if (Array.isArray(tok.nextIds)) {
-    for (const nextId of tok.nextIds.slice(0, 2)) {
+    for (const nextId of tok.nextIds.slice(0, 3)) {
       if (!tsRemuxCache.has(nextId)) {
         remuxTokenToTsBuffer(nextId).catch(() => {});
       }
