@@ -60,8 +60,9 @@ async function probeStreamCandidate(stream) {
     else if (detectedRes >= 700) { qualityLabel = "720p"; bonus = 55; }
     else if (detectedRes > 0) { qualityLabel = `${detectedRes}p`; bonus = 30; }
 
-    // Faster CDN gets up to +25 bonus points
+    // Faster CDN gets up to +25 bonus points; FlixHQ gets explicit top priority when verified live
     const speedBonus = Math.max(0, 25 - Math.floor(cdnLatencyMs / 100));
+    const providerPriorityBonus = stream.server === "FlixHQ" ? 30 : 0;
 
     return {
       ...stream,
@@ -70,7 +71,7 @@ async function probeStreamCandidate(stream) {
       title: `${stream.server} · ${qualityLabel} · ${cdnLatencyMs}ms`,
       _verified: true,
       _cdnMs: cdnLatencyMs,
-      _qualityScore: (bonus || stream._qualityScore) + speedBonus + (stream.isHls ? 10 : 0),
+      _qualityScore: (bonus || stream._qualityScore) + speedBonus + providerPriorityBonus + (stream.isHls ? 10 : 0),
     };
   } catch {
     return { ...stream, _verified: false, _cdnMs: Date.now() - t0 };
