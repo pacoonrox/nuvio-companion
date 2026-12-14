@@ -353,6 +353,13 @@ app.post("/api/streams/report-failure", (req, res) => {
   res.json({ recorded: true });
 });
 
+app.post("/api/client-log", (req, res) => {
+  const tag = String(req.body?.tag || "client");
+  const msg = String(req.body?.msg || "");
+  if (msg) console.log(`[${tag}] ${msg}`);
+  res.json({ ok: true });
+});
+
 // ---------------------------------------------------------------------------
 // Watch Progress & History Sync API (Cross-Apple-TV)
 // ---------------------------------------------------------------------------
