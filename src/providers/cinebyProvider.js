@@ -12,9 +12,28 @@
  *     episodes and repeat plays resolve instantly and re-bind cleanly on rotation.
  */
 
+import { isAdUrl } from "../hlsProxy.js";
+
 const STREAM_CACHE_TTL_MS = 5 * 60 * 1000;
+const RATE_LIMIT_COOLDOWN_MS = 60 * 1000;
 const USER_AGENT =
   "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+/**
+ * Ranks stream quality highest-first:
+ * 4K/2160p (100) -> 1440p (85) -> 1080p (75) -> Auto/ABR HLS (65) -> 720p (50) -> 480p (30) -> Unknown (20)
+ */
+export function scoreStreamQuality(label = "", url = "") {
+  const text = `${label} ${url}`.toLowerCase();
+  if (/(?:2160p|4k|uhd)/i.test(text)) return 100;
+  if (/(?:1440p|2k)/i.test(text)) return 85;
+  if (/(?:1080p|fhd|full\s*hd)/i.test(text)) return 75;
+  if (/\bauto\b|adaptive|master\.m3u8/i.test(text)) return 65;
+  if (/(?:720p|\bhd\b)/i.test(text)) return 50;
+  if (/(?:480p|\bsd\b)/i.test(text)) return 30;
+  if (/(?:360p)/i.test(text)) return 15;
+  return url.toLowerCase().includes(".m3u8") ? 60 : 20;
+}
 
 const DEFAULT_MOVIE_ENDPOINTS = [
   "/api/sources/movie/{tmdbId}",
@@ -128,7 +147,7 @@ function normalizeJsonStreams(payload, baseUrl, providerName) {
 
   for (const item of rawList) {
     const streamUrl = item?.url || item?.file || item?.hls || item?.src;
-    if (!streamUrl || !/^https?:\/\//i.test(streamUrl)) continue;
+    if (!streamUrl || !/^https?:\/\//i.test(streamUrl) || isAdUrl(streamUrl)) continue;
 
     const quality = item.quality || item.label || item.resolution || "Auto";
     const server = item.server || item.provider || new URL(baseUrl).hostname;
@@ -143,6 +162,7 @@ function normalizeJsonStreams(payload, baseUrl, providerName) {
       name: `${providerName} · ${quality}`,
       title: `${server}${item.lang ? ` · ${item.lang}` : ""}`,
       url: streamUrl,
+      _qualityScore: scoreStreamQuality(quality, streamUrl),
       behaviorHints: {
         notWebReady: true,
         proxyHeaders: { request: reqHeaders },
@@ -172,21 +192,25 @@ function extractInlineStreams(html, baseUrl, providerName) {
     found.add(match[0].replace(/\\u0026/g, "&"));
   }
   const host = new URL(baseUrl).hostname;
-  return [...found].slice(0, 8).map((url, idx) => ({
-    name: `${providerName} · Stream ${idx + 1}`,
-    title: `${host} (${url.includes(".m3u8") ? "HLS" : "MP4"})`,
-    url,
-    behaviorHints: {
-      notWebReady: true,
-      proxyHeaders: {
-        request: {
-          "User-Agent": USER_AGENT,
-          Referer: `${baseUrl}/`,
-          Origin: baseUrl,
+  return [...found]
+    .filter((url) => !isAdUrl(url))
+    .slice(0, 8)
+    .map((url, idx) => ({
+      name: `${providerName} · ${url.includes(".m3u8") ? "Auto" : `Stream ${idx + 1}`}`,
+      title: `${host} (${url.includes(".m3u8") ? "HLS" : "MP4"})`,
+      url,
+      _qualityScore: scoreStreamQuality(url.includes(".m3u8") ? "Auto" : "", url),
+      behaviorHints: {
+        notWebReady: true,
+        proxyHeaders: {
+          request: {
+            "User-Agent": USER_AGENT,
+            Referer: `${baseUrl}/`,
+            Origin: baseUrl,
+          },
         },
       },
-    },
-  }));
+    }));
 }
 
 function pickBestSearchMatch(results, { title, year, mediaType, tmdbId }) {
@@ -243,6 +267,28 @@ export class CinebyProvider {
     this.db = db;
     this.tmdbProvider = tmdbProvider;
     this.cache = new Map();
+    this.inFlight = new Map();
+    this.mirrorCooldownUntil = new Map();
+    this.failedStreamUrls = new Map();
+  }
+
+  reportStreamFailure(url) {
+    if (!url) return;
+    const prev = this.failedStreamUrls.get(url) || 0;
+    this.failedStreamUrls.set(url, prev + 1);
+  }
+
+  #isMirrorCoolingDown(baseUrl) {
+    const until = this.mirrorCooldownUntil.get(baseUrl) || 0;
+    return Date.now() < until;
+  }
+
+  #markMirrorRateLimited(baseUrl, retryAfterHeader = "") {
+    const parsedSec = Number(retryAfterHeader);
+    const delayMs = Number.isFinite(parsedSec) && parsedSec > 0
+      ? Math.min(300_000, parsedSec * 1000)
+      : RATE_LIMIT_COOLDOWN_MS;
+    this.mirrorCooldownUntil.set(baseUrl, Date.now() + delayMs);
   }
 
   get config() {
@@ -369,6 +415,10 @@ export class CinebyProvider {
 
     try {
       const res = await this.#fetchWithTimeout(targetUrl, baseUrl, timeoutMs, cfg.headers);
+      if (res.status === 429 || res.status === 503) {
+        this.#markMirrorRateLimited(baseUrl, res.headers.get("retry-after") || "");
+        return [];
+      }
       if (!res.ok) return [];
       const contentType = (res.headers.get("content-type") || "").toLowerCase();
       const body = await res.text();
@@ -386,7 +436,7 @@ export class CinebyProvider {
     }
   }
 
-  async getStreams(type, stremioId) {
+  async getStreams(type, stremioId, { proxyBaseUrl = "" } = {}) {
     if (!this.enabled) return [];
 
     const identity = await this.#resolveIdentity(type, stremioId);
@@ -397,35 +447,90 @@ export class CinebyProvider {
     const cacheKey = `${identity.mediaType}:${identity.tmdbId || identity.imdbId}:${identity.season ?? 0}:${identity.episode ?? 0}`;
     const cached = this.cache.get(cacheKey);
     if (cached && Date.now() < cached.expiresAt) {
-      return cached.streams;
+      return this.#finalizeStreams(cached.streams, { proxyBaseUrl });
     }
 
+    // Coalesce concurrent requests for the same title/episode to avoid rate limits
+    if (this.inFlight.has(cacheKey)) {
+      const raw = await this.inFlight.get(cacheKey);
+      return this.#finalizeStreams(raw, { proxyBaseUrl });
+    }
+
+    const work = this.#fetchStreamsAcrossMirrors(identity, cacheKey);
+    this.inFlight.set(cacheKey, work);
+    try {
+      const raw = await work;
+      return this.#finalizeStreams(raw, { proxyBaseUrl });
+    } finally {
+      this.inFlight.delete(cacheKey);
+    }
+  }
+
+  #finalizeStreams(streams, { proxyBaseUrl = "" } = {}) {
+    const adBlockEnabled = this.config?.adBlock !== false;
+    const deduped = new Map();
+    for (const s of streams) {
+      if (!s?.url || (adBlockEnabled && isAdUrl(s.url))) continue;
+      if (!deduped.has(s.url)) deduped.set(s.url, s);
+    }
+    const ranked = [...deduped.values()].sort((a, b) => {
+      const failA = this.failedStreamUrls.get(a.url) || 0;
+      const failB = this.failedStreamUrls.get(b.url) || 0;
+      if (failA !== failB) return failA - failB;
+      return (b._qualityScore || 0) - (a._qualityScore || 0);
+    });
+
+    return ranked.map((s) => {
+      const { _qualityScore, ...clean } = s;
+      if (adBlockEnabled && proxyBaseUrl && clean.url.toLowerCase().includes(".m3u8")) {
+        const reqHeaders = clean.behaviorHints?.proxyHeaders?.request || {};
+        const params = new URLSearchParams({ url: clean.url });
+        if (reqHeaders.Referer) params.set("referer", reqHeaders.Referer);
+        if (reqHeaders.Origin) params.set("origin", reqHeaders.Origin);
+        return {
+          ...clean,
+          url: `${proxyBaseUrl}?${params.toString()}`,
+        };
+      }
+      return clean;
+    });
+  }
+
+  async #fetchStreamsAcrossMirrors(identity, cacheKey) {
     const cfg = this.config || {};
     const configuredTemplates =
       identity.mediaType === "tv"
         ? cfg.tvEndpoints || (cfg.tvEndpoint ? [cfg.tvEndpoint] : DEFAULT_TV_ENDPOINTS)
         : cfg.movieEndpoints || (cfg.movieEndpoint ? [cfg.movieEndpoint] : DEFAULT_MOVIE_ENDPOINTS);
 
-    // Put last-known-working endpoint profile first for fast resolution
     const orderedTemplates = [...new Set([
       ...(identity.preferredEndpoint ? [identity.preferredEndpoint] : []),
       ...configuredTemplates,
     ])];
 
-    // Order healthy mirrors with preferredDomain first if it's still healthy
-    const healthyMirrors = this.domainManager.getHealthyDomains(this.id);
+    const healthyMirrors = this.domainManager
+      .getHealthyDomains(this.id)
+      .filter((m) => !this.#isMirrorCoolingDown(m.replace(/\/+$/, "")));
+
     const orderedMirrors =
       identity.preferredDomain && healthyMirrors.includes(identity.preferredDomain)
         ? [identity.preferredDomain, ...healthyMirrors.filter((m) => m !== identity.preferredDomain)]
         : healthyMirrors;
 
+    const collected = [];
+    const maxMirrorsToCollect = 3;
+    let mirrorsUsed = 0;
+
     for (const mirror of orderedMirrors) {
+      if (mirrorsUsed >= maxMirrorsToCollect && collected.length >= 3) break;
       const baseUrl = mirror.replace(/\/+$/, "");
+      let mirrorStreams = [];
 
       // Tier 1: Direct canonical ID & cached slug endpoints
       for (const tpl of orderedTemplates) {
         const streams = await this.#tryEndpoint(baseUrl, tpl, identity, cfg);
         if (streams.length > 0) {
+          mirrorStreams = streams;
           this.db?.upsertMediaBinding({
             providerId: this.id,
             contentId: identity.canonicalContentId,
@@ -439,38 +544,49 @@ export class CinebyProvider {
             siteSlug: identity.siteSlug,
             endpointProfile: tpl,
           });
-          this.cache.set(cacheKey, { streams, expiresAt: Date.now() + STREAM_CACHE_TTL_MS });
-          return streams;
+          break;
         }
       }
 
       // Tier 2: Dynamic title/year search to correlate site-specific slug/ID on this mirror
-      const searchMatch = await this.#searchMirrorForSlug(baseUrl, identity, cfg);
-      if (searchMatch) {
-        identity.siteId = searchMatch.siteId || identity.siteId;
-        identity.siteSlug = searchMatch.siteSlug || identity.siteSlug;
-        for (const tpl of orderedTemplates) {
-          if (!tpl.includes("{siteId}") && !tpl.includes("{siteSlug}")) continue;
-          const streams = await this.#tryEndpoint(baseUrl, tpl, identity, cfg);
-          if (streams.length > 0) {
-            this.db?.upsertMediaBinding({
-              providerId: this.id,
-              contentId: identity.canonicalContentId,
-              mediaType: identity.mediaType,
-              tmdbId: identity.tmdbId,
-              imdbId: identity.imdbId,
-              title: identity.title,
-              year: identity.year,
-              domain: baseUrl,
-              siteId: identity.siteId,
-              siteSlug: identity.siteSlug,
-              endpointProfile: tpl,
-            });
-            this.cache.set(cacheKey, { streams, expiresAt: Date.now() + STREAM_CACHE_TTL_MS });
-            return streams;
+      if (mirrorStreams.length === 0) {
+        const searchMatch = await this.#searchMirrorForSlug(baseUrl, identity, cfg);
+        if (searchMatch) {
+          identity.siteId = searchMatch.siteId || identity.siteId;
+          identity.siteSlug = searchMatch.siteSlug || identity.siteSlug;
+          for (const tpl of orderedTemplates) {
+            if (!tpl.includes("{siteId}") && !tpl.includes("{siteSlug}")) continue;
+            const streams = await this.#tryEndpoint(baseUrl, tpl, identity, cfg);
+            if (streams.length > 0) {
+              mirrorStreams = streams;
+              this.db?.upsertMediaBinding({
+                providerId: this.id,
+                contentId: identity.canonicalContentId,
+                mediaType: identity.mediaType,
+                tmdbId: identity.tmdbId,
+                imdbId: identity.imdbId,
+                title: identity.title,
+                year: identity.year,
+                domain: baseUrl,
+                siteId: identity.siteId,
+                siteSlug: identity.siteSlug,
+                endpointProfile: tpl,
+              });
+              break;
+            }
           }
         }
       }
+
+      if (mirrorStreams.length > 0) {
+        mirrorsUsed += 1;
+        collected.push(...mirrorStreams);
+      }
+    }
+
+    if (collected.length > 0) {
+      this.cache.set(cacheKey, { streams: collected, expiresAt: Date.now() + STREAM_CACHE_TTL_MS });
+      return collected;
     }
 
     this.db?.markMediaBindingFailed(this.id, identity.canonicalContentId);

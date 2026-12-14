@@ -6,6 +6,7 @@ import { CompanionDB } from "./db.js";
 import { DomainManager } from "./domainManager.js";
 import { TmdbCatalogProvider } from "./providers/tmdbCatalog.js";
 import { CinebyProvider } from "./providers/cinebyProvider.js";
+import { handleHlsProxyRequest } from "./hlsProxy.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(__dirname, "..");
@@ -191,12 +192,23 @@ app.get("/stream/:type/:id.json", async (req, res) => {
   try {
     const { type } = req.params;
     const id = decodeURIComponent(req.params.id);
-    const streams = await cinebyProvider.getStreams(type, id);
+    const hostHeader = req.get("host") || `192.168.1.237:${PORT}`;
+    const proxyBaseUrl = `${req.protocol}://${hostHeader}/proxy/hls`;
+    const streams = await cinebyProvider.getStreams(type, id, { proxyBaseUrl });
     res.json({ streams });
   } catch (err) {
     console.error("[stream] error:", err);
     res.status(500).json({ streams: [], error: err.message });
   }
+});
+
+app.get("/proxy/hls", handleHlsProxyRequest);
+
+app.post("/api/streams/report-failure", (req, res) => {
+  const url = String(req.body?.url || "");
+  if (!url) return res.status(400).json({ error: "url is required" });
+  cinebyProvider.reportStreamFailure(url);
+  res.json({ recorded: true });
 });
 
 // ---------------------------------------------------------------------------
