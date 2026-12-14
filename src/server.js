@@ -45,6 +45,21 @@ const cinebyProvider = new CinebyProvider({
   tmdbProvider,
 });
 
+// Keep embed origin, stream API host, and cipher key continuously synced in the background
+setTimeout(() => {
+  cinebyProvider.refreshRuntimeConfig({ force: true }).catch(() => {});
+}, 3000);
+const runtimeRefreshTimer = setInterval(() => {
+  cinebyProvider.refreshRuntimeConfig({ force: true }).catch(() => {});
+}, 30 * 60 * 1000);
+runtimeRefreshTimer.unref();
+
+// Proactively sweep candidate TLDs every 6 hours even while current mirrors are healthy
+const proactiveSweepTimer = setInterval(() => {
+  domainManager.scavengeProactiveDomains("cineby").catch(() => {});
+}, 6 * 60 * 60 * 1000);
+proactiveSweepTimer.unref();
+
 const app = express();
 app.use(cors());
 app.use(express.json({ limit: "1mb" }));
