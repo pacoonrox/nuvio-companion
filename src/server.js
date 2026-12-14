@@ -599,8 +599,21 @@ app.get("/api/profiles", (_req, res) => {
 
 app.post("/api/profiles", (req, res) => {
   try {
+    const cleanName = String(req.body?.name || "").trim();
+    // Ensure any account named "Mom" (case-insensitive) shares a single canonical profile ID across TVs
+    if (cleanName.toLowerCase() === "mom") {
+      const existingMom = db.listProfiles().find((p) => String(p.name || "").trim().toLowerCase() === "mom");
+      if (existingMom) {
+        const updated = db.updateProfile(existingMom.id, {
+          name: cleanName,
+          avatarColor: req.body?.avatarColor || existingMom.avatar_color,
+          avatarUrl: req.body?.avatarUrl !== undefined ? req.body.avatarUrl : existingMom.avatar_url,
+        });
+        return res.json({ profile: updated || existingMom, profiles: db.listProfiles() });
+      }
+    }
     const profile = db.createProfile({
-      name: req.body?.name,
+      name: cleanName,
       avatarColor: req.body?.avatarColor || "blue",
       avatarUrl: req.body?.avatarUrl || "",
     });
