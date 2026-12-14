@@ -4,7 +4,13 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { CompanionDB } from "./db.js";
 import { DomainManager } from "./domainManager.js";
-import { TmdbCatalogProvider } from "./providers/tmdbCatalog.js";
+import {
+  TmdbCatalogProvider,
+  SEERR_STUDIOS,
+  SEERR_NETWORKS,
+  MOVIE_GENRES,
+  TV_GENRES,
+} from "./providers/tmdbCatalog.js";
 import { CinebyProvider } from "./providers/cinebyProvider.js";
 import { handleHlsProxyRequest } from "./hlsProxy.js";
 
@@ -69,21 +75,94 @@ app.get("/manifest.json", (_req, res) => {
       id: "continue_watching",
       name: "Continue Watching",
     },
+    {
+      type: "series",
+      id: "next_up",
+      name: "Next Up",
+    },
   ];
 
   if (tmdbProvider.enabled) {
-    catalogs.unshift(
+    catalogs.push(
       {
         type: "movie",
-        id: "tmdb_trending_movies",
-        name: "Trending Movies",
-        extra: [{ name: "search", isRequired: false }, { name: "skip", isRequired: false }],
+        id: "tmdb_popular_movies",
+        name: "Popular Movies",
+        extra: [
+          { name: "search", isRequired: false },
+          { name: "genre", isRequired: false, options: Object.keys(MOVIE_GENRES) },
+          { name: "skip", isRequired: false },
+        ],
       },
       {
         type: "series",
-        id: "tmdb_trending_series",
-        name: "Trending TV Shows",
-        extra: [{ name: "search", isRequired: false }, { name: "skip", isRequired: false }],
+        id: "tmdb_popular_series",
+        name: "Popular Series",
+        extra: [
+          { name: "search", isRequired: false },
+          { name: "genre", isRequired: false, options: Object.keys(TV_GENRES) },
+          { name: "skip", isRequired: false },
+        ],
+      },
+      {
+        type: "movie",
+        id: "tmdb_upcoming_movies",
+        name: "Upcoming Movies",
+        extra: [{ name: "skip", isRequired: false }],
+      },
+      {
+        type: "series",
+        id: "tmdb_upcoming_series",
+        name: "Upcoming Series",
+        extra: [{ name: "skip", isRequired: false }],
+      },
+      {
+        type: "series",
+        id: "network_apple_tv",
+        name: "Apple TV+",
+        extra: [{ name: "skip", isRequired: false }],
+      },
+      {
+        type: "series",
+        id: "network_netflix",
+        name: "Netflix",
+        extra: [{ name: "skip", isRequired: false }],
+      },
+      {
+        type: "series",
+        id: "network_hbo",
+        name: "HBO",
+        extra: [{ name: "skip", isRequired: false }],
+      },
+      {
+        type: "series",
+        id: "network_paramount",
+        name: "Paramount+",
+        extra: [{ name: "skip", isRequired: false }],
+      },
+      {
+        type: "series",
+        id: "network_disney",
+        name: "Disney+",
+        extra: [{ name: "skip", isRequired: false }],
+      },
+      {
+        type: "movie",
+        id: "tmdb_studios",
+        name: "Studios",
+        extra: [
+          { name: "genre", isRequired: false, options: Object.keys(SEERR_STUDIOS) },
+          { name: "skip", isRequired: false },
+        ],
+      },
+      {
+        type: "series",
+        id: "tmdb_networks",
+        name: "Networks",
+        extra: [
+          { name: "genre", isRequired: false, options: Object.keys(SEERR_NETWORKS) },
+          { name: "skip", isRequired: false },
+        ],
       }
     );
   }
@@ -110,10 +189,14 @@ async function handleCatalog(req, res) {
     const { type, id } = req.params;
     const extra = parseExtra(req.params.extra || "");
     const search = extra.search || req.query.search || "";
+    const genre = extra.genre || req.query.genre || "";
     const skip = Number(extra.skip || req.query.skip || 0);
 
-    if (id === "continue_watching") {
-      const items = db.listProgress({ includeCompleted: false, limit: 40 });
+    if (id === "continue_watching" || id === "next_up") {
+      const allItems = db.listProgress({ includeCompleted: false, limit: 60 });
+      const items = id === "next_up"
+        ? allItems.filter((r) => (r.season > 0 || r.episode > 0) && r.position_sec <= 5)
+        : allItems.filter((r) => r.position_sec > 5 || (r.season === 0 && r.episode === 0));
       const metas = items.map((row) => {
         const epTag = row.season > 0 || row.episode > 0
           ? `S${String(row.season).padStart(2, "0")}E${String(row.episode).padStart(2, "0")}`
@@ -123,7 +206,7 @@ async function handleCatalog(req, res) {
             ? `Resume at ${Math.floor(row.position_sec / 60)}m / ${Math.floor(row.duration_sec / 60)}m`
             : `Resume at ${Math.floor(row.position_sec / 60)}m`
           : epTag
-            ? `Up Next: ${epTag}`
+            ? `Next Up: ${epTag}`
             : "Continue Watching";
         return {
           id: row.content_id,
@@ -138,11 +221,53 @@ async function handleCatalog(req, res) {
       return res.json({ metas });
     }
 
-    if (id === "tmdb_trending_movies" || id === "tmdb_trending_series") {
+    const NETWORK_CATALOG_MAP = {
+      network_apple_tv: SEERR_NETWORKS["Apple TV+"],
+      network_netflix: SEERR_NETWORKS.Netflix,
+      network_hbo: SEERR_NETWORKS.HBO,
+      network_paramount: SEERR_NETWORKS["Paramount+"],
+      network_disney: SEERR_NETWORKS["Disney+"],
+    };
+
+    if (NETWORK_CATALOG_MAP[id]) {
       const metas = await tmdbProvider.getCatalog({
-        type: id === "tmdb_trending_series" ? "series" : "movie",
-        category: "trending",
-        search,
+        type: "series",
+        networkId: NETWORK_CATALOG_MAP[id],
+        skip,
+      });
+      return res.json({ metas });
+    }
+
+    if (id === "tmdb_popular_movies" || id === "tmdb_trending_movies") {
+      const metas = await tmdbProvider.getCatalog({ type: "movie", category: "popular", search, genre, skip });
+      return res.json({ metas });
+    }
+    if (id === "tmdb_popular_series" || id === "tmdb_trending_series") {
+      const metas = await tmdbProvider.getCatalog({ type: "series", category: "popular", search, genre, skip });
+      return res.json({ metas });
+    }
+    if (id === "tmdb_upcoming_movies") {
+      const metas = await tmdbProvider.getCatalog({ type: "movie", category: "upcoming", skip });
+      return res.json({ metas });
+    }
+    if (id === "tmdb_upcoming_series") {
+      const metas = await tmdbProvider.getCatalog({ type: "series", category: "upcoming", skip });
+      return res.json({ metas });
+    }
+    if (id === "tmdb_studios") {
+      const metas = await tmdbProvider.getCatalog({
+        type: "movie",
+        category: "studio",
+        genre: genre || "A24",
+        skip,
+      });
+      return res.json({ metas });
+    }
+    if (id === "tmdb_networks") {
+      const metas = await tmdbProvider.getCatalog({
+        type: "series",
+        category: "network",
+        genre: genre || "Apple TV+",
         skip,
       });
       return res.json({ metas });
@@ -314,6 +439,17 @@ app.get("/api/history", (req, res) => {
   const profileId = String(req.query.profileId || "default");
   const limit = Math.min(500, Number(req.query.limit || 100));
   res.json({ profileId, items: db.listHistory({ profileId, limit }) });
+});
+
+app.get("/api/calendar/upcoming", async (req, res) => {
+  try {
+    const profileId = String(req.query.profileId || "default");
+    const tracked = db.listProgress({ profileId, includeCompleted: true, limit: 100 });
+    const events = await tmdbProvider.getUpcomingCalendar(tracked);
+    res.json({ profileId, tmdbEnabled: tmdbProvider.enabled, count: events.length, events });
+  } catch (err) {
+    res.status(500).json({ events: [], error: err.message });
+  }
 });
 
 // ---------------------------------------------------------------------------

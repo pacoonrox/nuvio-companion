@@ -1,12 +1,72 @@
 /**
- * Optional standalone Seerr-style TMDB Catalog provider.
- * Completely independent of any *arr or Seerr instance — just set TMDB_API_KEY
- * (or TMDB_READ_TOKEN) to browse popular/trending movies & TV shows.
+ * Standalone Seerr-style TMDB Catalog & Upcoming Calendar Provider.
+ * Zero dependency on any *arr/Seerr instance or local media library.
+ * Set TMDB_API_KEY or TMDB_READ_TOKEN to enable discovery shelves,
+ * studio/network/genre filters, search, and tracked-show release calendars.
  */
 
 const TMDB_BASE = "https://api.themoviedb.org/3";
 const TMDB_IMG = "https://image.tmdb.org/t/p";
 const CACHE_TTL_MS = 10 * 60 * 1000;
+
+export const SEERR_STUDIOS = {
+  Disney: 2,
+  "20th Century Studios": 127928,
+  "Sony Pictures": 34,
+  "Warner Bros. Pictures": 174,
+  Universal: 33,
+  Paramount: 4,
+  Pixar: 3,
+  DreamWorks: 521,
+  "Marvel Studios": 420,
+  DC: 9993,
+  A24: 41077,
+};
+
+export const SEERR_NETWORKS = {
+  "Apple TV+": 2552,
+  Netflix: 213,
+  HBO: 49,
+  "Paramount+": 4330,
+  "Disney+": 2739,
+  "Prime Video": 1024,
+  Hulu: 453,
+  Peacock: 3353,
+  AMC: 174,
+  Showtime: 67,
+  Starz: 318,
+};
+
+export const MOVIE_GENRES = {
+  Action: 28,
+  Adventure: 12,
+  Animation: 16,
+  Comedy: 35,
+  Crime: 80,
+  Documentary: 99,
+  Drama: 18,
+  Fantasy: 14,
+  Horror: 27,
+  Mystery: 9648,
+  Romance: 10749,
+  "Sci-Fi": 878,
+  Thriller: 53,
+};
+
+export const TV_GENRES = {
+  "Action & Adventure": 10759,
+  Animation: 16,
+  Comedy: 35,
+  Crime: 80,
+  Documentary: 99,
+  Drama: 18,
+  Mystery: 9648,
+  "Sci-Fi & Fantasy": 10765,
+};
+
+function todayIso() {
+  return new Date().toISOString().slice(0, 10);
+}
 
 export class TmdbCatalogProvider {
   constructor({ apiKey = "", readToken = "" } = {}) {
@@ -42,20 +102,10 @@ export class TmdbCatalogProvider {
     return data;
   }
 
-  async getCatalog({ type = "movie", category = "popular", search = "", skip = 0 } = {}) {
-    if (!this.enabled) return [];
-    const mediaType = type === "series" ? "tv" : "movie";
-    const page = Math.floor(Number(skip) / 20) + 1;
-
-    const data = search
-      ? await this.#fetch(`/search/${mediaType}`, { query: search, page })
-      : category === "trending"
-        ? await this.#fetch(`/trending/${mediaType}/week`, { page })
-        : await this.#fetch(`/${mediaType}/popular`, { page });
-
-    return (data.results || []).map((item) => ({
+  #mapCatalogItem(item, mediaType) {
+    return {
       id: `tmdb:${mediaType}:${item.id}`,
-      type,
+      type: mediaType === "tv" ? "series" : "movie",
       name: item.title || item.name || "Untitled",
       poster: item.poster_path ? `${TMDB_IMG}/w500${item.poster_path}` : undefined,
       background: item.backdrop_path ? `${TMDB_IMG}/w1280${item.backdrop_path}` : undefined,
@@ -63,7 +113,68 @@ export class TmdbCatalogProvider {
       releaseInfo: (item.release_date || item.first_air_date || "").slice(0, 4) || undefined,
       imdbRating: item.vote_average ? Number(item.vote_average).toFixed(1) : undefined,
       description: item.overview || "",
-    }));
+    };
+  }
+
+  async getCatalog({
+    type = "movie",
+    category = "popular",
+    search = "",
+    genre = "",
+    studioId = "",
+    networkId = "",
+    skip = 0,
+  } = {}) {
+    if (!this.enabled) return [];
+    const mediaType = type === "series" ? "tv" : "movie";
+    const page = Math.floor(Number(skip) / 20) + 1;
+
+    let data;
+    if (search) {
+      data = await this.#fetch(`/search/${mediaType}`, { query: search, page });
+    } else if (studioId || (category === "studio" && genre && SEERR_STUDIOS[genre])) {
+      const id = studioId || SEERR_STUDIOS[genre];
+      data = await this.#fetch("/discover/movie", {
+        with_companies: id,
+        sort_by: "popularity.desc",
+        page,
+      });
+    } else if (networkId || (category === "network" && genre && SEERR_NETWORKS[genre])) {
+      const id = networkId || SEERR_NETWORKS[genre];
+      data = await this.#fetch("/discover/tv", {
+        with_networks: id,
+        sort_by: "popularity.desc",
+        page,
+      });
+    } else if (genre) {
+      const genreMap = mediaType === "tv" ? TV_GENRES : MOVIE_GENRES;
+      const genreId = genreMap[genre] || genre;
+      data = await this.#fetch(`/discover/${mediaType}`, {
+        with_genres: genreId,
+        sort_by: "popularity.desc",
+        page,
+      });
+    } else if (category === "upcoming") {
+      if (mediaType === "movie") {
+        data = await this.#fetch("/discover/movie", {
+          "primary_release_date.gte": todayIso(),
+          sort_by: "popularity.desc",
+          page,
+        });
+      } else {
+        data = await this.#fetch("/discover/tv", {
+          "first_air_date.gte": todayIso(),
+          sort_by: "popularity.desc",
+          page,
+        });
+      }
+    } else if (category === "trending") {
+      data = await this.#fetch(`/trending/${mediaType}/week`, { page });
+    } else {
+      data = await this.#fetch(`/${mediaType}/popular`, { page });
+    }
+
+    return (data.results || []).map((item) => this.#mapCatalogItem(item, mediaType));
   }
 
   async getMeta(stremioId, type = "movie") {
@@ -98,5 +209,79 @@ export class TmdbCatalogProvider {
     }
     const hit = data.movie_results?.[0] || data.tv_results?.[0];
     return hit ? { mediaType: data.movie_results?.[0] ? "movie" : "tv", tmdbId: String(hit.id) } : null;
+  }
+
+  /**
+   * Builds a personalized upcoming release calendar from tracked shows & movies:
+   * - For tracked TV series: checks next_episode_to_air.
+   * - For tracked movies: checks belongs_to_collection for future sequel releases.
+   */
+  async getUpcomingCalendar(trackedRows = []) {
+    if (!this.enabled) return [];
+    const today = todayIso();
+    const seen = new Set();
+    const events = [];
+
+    for (const row of trackedRows) {
+      const contentId = String(row.content_id || "");
+      if (!contentId || seen.has(contentId)) continue;
+      seen.add(contentId);
+
+      let mediaType = row.content_type === "series" || row.season > 0 ? "tv" : "movie";
+      let tmdbId = "";
+      if (contentId.startsWith("tmdb:")) {
+        const parts = contentId.split(":");
+        tmdbId = parts[2] || parts[1] || "";
+        if (parts[1] === "tv" || parts[1] === "series") mediaType = "tv";
+      } else if (contentId.startsWith("tt")) {
+        const hit = await this.findByImdbId(contentId, mediaType === "tv" ? "series" : "movie").catch(() => null);
+        if (hit) {
+          tmdbId = hit.tmdbId;
+          mediaType = hit.mediaType;
+        }
+      }
+      if (!tmdbId) continue;
+
+      try {
+        if (mediaType === "tv") {
+          const tv = await this.#fetch(`/tv/${tmdbId}`);
+          const nextEp = tv.next_episode_to_air;
+          if (nextEp?.air_date && nextEp.air_date >= today) {
+            events.push({
+              contentId: `tmdb:tv:${tmdbId}`,
+              type: "series",
+              title: tv.name || row.title,
+              poster: tv.poster_path ? `${TMDB_IMG}/w500${tv.poster_path}` : row.poster || "",
+              releaseDate: nextEp.air_date,
+              season: nextEp.season_number,
+              episode: nextEp.episode_number,
+              episodeTitle: nextEp.name || "",
+              label: `S${String(nextEp.season_number).padStart(2, "0")}E${String(nextEp.episode_number).padStart(2, "0")} · ${nextEp.name || "New Episode"}`,
+            });
+          }
+        } else {
+          const movie = await this.#fetch(`/movie/${tmdbId}`);
+          if (movie.belongs_to_collection?.id) {
+            const col = await this.#fetch(`/collection/${movie.belongs_to_collection.id}`);
+            for (const part of col.parts || []) {
+              if (part.release_date && part.release_date >= today) {
+                events.push({
+                  contentId: `tmdb:movie:${part.id}`,
+                  type: "movie",
+                  title: part.title,
+                  poster: part.poster_path ? `${TMDB_IMG}/w500${part.poster_path}` : "",
+                  releaseDate: part.release_date,
+                  label: `Upcoming Sequel (${movie.belongs_to_collection.name})`,
+                });
+              }
+            }
+          }
+        }
+      } catch {
+        // Skip individual TMDB lookup errors cleanly
+      }
+    }
+
+    return events.sort((a, b) => a.releaseDate.localeCompare(b.releaseDate));
   }
 }
