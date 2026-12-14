@@ -1,68 +1,37 @@
-/**
- * Cineby / Cinemeby domain-rotating & format-resilient stream provider.
- *
- * 3-Tier Media <-> Domain Correlation Engine:
- *   Tier 1 (Canonical ID): Maps catalog TMDB / IMDb IDs directly across any
- *     rotated domain or subdomain using ordered multi-format endpoint templates.
- *   Tier 2 (Search & Fuzzy Slug): If a mirror switches to internal site IDs or
- *     slugs instead of TMDB IDs, queries configured searchEndpoints by title +
- *     year, matches the best result, and resolves streams via {siteId}/{siteSlug}.
- *   Tier 3 (SQLite Binding Cache): Persists verified (content_id <-> domain,
- *     site_id, site_slug, endpoint_profile) in media_domain_bindings so series
- *     episodes and repeat plays resolve instantly and re-bind cleanly on rotation.
- */
-
+import crypto from "node:crypto";
 import { isAdUrl } from "../hlsProxy.js";
 
 const STREAM_CACHE_TTL_MS = 5 * 60 * 1000;
+const RUNTIME_CONFIG_TTL_MS = 30 * 60 * 1000;
 const RATE_LIMIT_COOLDOWN_MS = 60 * 1000;
 const USER_AGENT =
   "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
-/**
- * Ranks stream quality highest-first:
- * 4K/2160p (100) -> 1440p (85) -> 1080p (75) -> Auto/ABR HLS (65) -> 720p (50) -> 480p (30) -> Unknown (20)
- */
+const DEFAULT_EMBED_ORIGIN = "https://vidnest.fun";
+const DEFAULT_API_ORIGIN = "https://promox.vidnest.fun";
+const DEFAULT_CIPHER_KEY = "K3p8vQ2mX9rL5wZ0fN7bG1sH4tJ6dC9_y8S3wM1nQ5pL2";
+
+// Verified multi-server backend routes (ordered by reliability & HLS quality)
+const BACKEND_SERVERS = [
+  { id: "beta", name: "Beta", moviePath: "/flixhq/movie/{tmdbId}", tvPath: "/flixhq/tv/{tmdbId}/{season}/{episode}" },
+  { id: "catflix", name: "Catflix", moviePath: "/yflix/movie/{tmdbId}", tvPath: "/yflix/tv/{tmdbId}/{season}/{episode}" },
+  { id: "filxer", name: "Filxer", moviePath: "/rogflix/movie/{tmdbId}", tvPath: "/rogflix/tv/{tmdbId}/{season}/{episode}" },
+  { id: "gama", name: "Gama", moviePath: "/vidzee/movie/{tmdbId}", tvPath: "/vidzee/tv/{tmdbId}/{season}/{episode}" },
+  { id: "lamda", name: "Lamda", moviePath: "/ophim/movie/{tmdbId}", tvPath: "/ophim/tv/{tmdbId}/{season}/{episode}" },
+  { id: "delta", name: "Delta", moviePath: "/allmovies/movie/{tmdbId}", tvPath: "/allmovies/tv/{tmdbId}/{season}/{episode}" },
+  { id: "hexa", name: "Hexa", moviePath: "/vidlink/movie/{tmdbId}", tvPath: "/vidlink/tv/{tmdbId}/{season}/{episode}" },
+];
+
 export function scoreStreamQuality(label = "", url = "") {
   const text = `${label} ${url}`.toLowerCase();
   if (/(?:2160p|4k|uhd)/i.test(text)) return 100;
   if (/(?:1440p|2k)/i.test(text)) return 85;
   if (/(?:1080p|fhd|full\s*hd)/i.test(text)) return 75;
-  if (/\bauto\b|adaptive|master\.m3u8/i.test(text)) return 65;
+  if (/\bauto\b|adaptive|master\.(?:m3u8|txt)|\/hls\//i.test(text)) return 70;
   if (/(?:720p|\bhd\b)/i.test(text)) return 50;
   if (/(?:480p|\bsd\b)/i.test(text)) return 30;
   if (/(?:360p)/i.test(text)) return 15;
-  return url.toLowerCase().includes(".m3u8") ? 60 : 20;
-}
-
-const DEFAULT_MOVIE_ENDPOINTS = [
-  "/api/sources/movie/{tmdbId}",
-  "/api/v1/movie/{tmdbId}/streams",
-  "/api/movie/{tmdbId}",
-  "/movie/{tmdbId}",
-  "/api/sources/movie/{siteId}",
-  "/watch/movie/{siteSlug}",
-];
-
-const DEFAULT_TV_ENDPOINTS = [
-  "/api/sources/tv/{tmdbId}/{season}/{episode}",
-  "/api/v1/tv/{tmdbId}/{season}/{episode}/streams",
-  "/api/tv/{tmdbId}/{season}/{episode}",
-  "/tv/{tmdbId}/{season}/{episode}",
-  "/api/sources/tv/{siteId}/{season}/{episode}",
-  "/watch/tv/{siteSlug}/{season}/{episode}",
-];
-
-const DEFAULT_SEARCH_ENDPOINTS = [
-  "/api/search?q={query}",
-  "/api/v1/search?query={query}",
-];
-
-function normalizeTitle(str) {
-  return String(str || "")
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, " ")
-    .trim();
+  return url.toLowerCase().includes(".m3u8") || url.toLowerCase().includes("/hls/") ? 65 : 40;
 }
 
 function parseStremioId(rawId, type = "movie") {
@@ -82,7 +51,7 @@ function parseStremioId(rawId, type = "movie") {
         episode: parts[4] ? Number(parts[4]) : null,
       };
     }
-    const mediaType = type === "series" ? "tv" : "movie";
+    const mediaType = type === "series" || type === "tv" ? "tv" : "movie";
     return {
       canonicalContentId: `tmdb:${mediaType}:${parts[1] || ""}`,
       source: "tmdb",
@@ -95,7 +64,7 @@ function parseStremioId(rawId, type = "movie") {
   }
 
   if (parts[0].startsWith("tt")) {
-    const mediaType = type === "series" || parts.length >= 3 ? "tv" : "movie";
+    const mediaType = type === "series" || type === "tv" || parts.length >= 3 ? "tv" : "movie";
     return {
       canonicalContentId: parts[0],
       source: "imdb",
@@ -107,157 +76,105 @@ function parseStremioId(rawId, type = "movie") {
     };
   }
 
+  // Raw numeric TMDB id (e.g. "550")
+  if (/^\d+$/.test(parts[0])) {
+    const mediaType = type === "series" || type === "tv" ? "tv" : "movie";
+    return {
+      canonicalContentId: `tmdb:${mediaType}:${parts[0]}`,
+      source: "tmdb",
+      mediaType,
+      tmdbId: parts[0],
+      imdbId: "",
+      season: parts[1] ? Number(parts[1]) : null,
+      episode: parts[2] ? Number(parts[2]) : null,
+    };
+  }
+
   return null;
 }
 
-function interpolateTemplate(template, vars) {
-  const t = String(template || "");
-  if (t.includes("{tmdbId}") && !vars.tmdbId) return null;
-  if (t.includes("{imdbId}") && !vars.imdbId) return null;
-  if (t.includes("{siteId}") && !vars.siteId) return null;
-  if (t.includes("{siteSlug}") && !vars.siteSlug) return null;
-  if (t.includes("{query}") && !vars.title) return null;
-
-  return t
-    .replace(/\{id\}/g, encodeURIComponent(vars.tmdbId || vars.imdbId || vars.siteId || ""))
-    .replace(/\{tmdbId\}/g, encodeURIComponent(vars.tmdbId || ""))
-    .replace(/\{imdbId\}/g, encodeURIComponent(vars.imdbId || ""))
-    .replace(/\{siteId\}/g, encodeURIComponent(vars.siteId || ""))
-    .replace(/\{siteSlug\}/g, encodeURIComponent(vars.siteSlug || ""))
-    .replace(/\{query\}/g, encodeURIComponent(vars.title || ""))
-    .replace(/\{season\}/g, encodeURIComponent(String(vars.season ?? 1)))
-    .replace(/\{episode\}/g, encodeURIComponent(String(vars.episode ?? 1)));
+function withNonceUrl(url) {
+  const n = crypto.randomBytes(16).toString("base64url");
+  return `${url}${url.includes("?") ? "&" : "?"}_n=${encodeURIComponent(n)}`;
 }
 
-function normalizeJsonStreams(payload, baseUrl, providerName) {
+function decryptCipherPayload(json, key) {
+  if (json && json.v === 2 && json.d && json.n) {
+    const keyBuf = crypto.createHash("sha256").update(`${json.n}|${key}`).digest();
+    const raw = Buffer.from(json.d, "base64url");
+    const iv = raw.subarray(0, 12);
+    const ciphertext = raw.subarray(12, raw.length - 16);
+    const tag = raw.subarray(raw.length - 16);
+    const decipher = crypto.createDecipheriv("aes-256-gcm", keyBuf, iv);
+    decipher.setAuthTag(tag);
+    const plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString("utf8");
+    return JSON.parse(plaintext);
+  }
+  return json;
+}
+
+function extractStreamsFromDecrypted(payload, server, embedOrigin) {
   const streams = [];
-  const rawList = Array.isArray(payload)
-    ? payload
-    : Array.isArray(payload?.streams)
-      ? payload.streams
-      : Array.isArray(payload?.sources)
-        ? payload.sources
-        : Array.isArray(payload?.data?.sources)
-          ? payload.data.sources
-          : Array.isArray(payload?.data?.streams)
-            ? payload.data.streams
-            : payload?.url || payload?.file || payload?.hls
-              ? [payload]
-              : [];
+  if (!payload || typeof payload !== "object") return streams;
 
-  for (const item of rawList) {
-    const streamUrl = item?.url || item?.file || item?.hls || item?.src;
-    if (!streamUrl || !/^https?:\/\//i.test(streamUrl) || isAdUrl(streamUrl)) continue;
-
-    const quality = item.quality || item.label || item.resolution || "Auto";
-    const server = item.server || item.provider || new URL(baseUrl).hostname;
-    const reqHeaders = {
-      "User-Agent": USER_AGENT,
-      Referer: `${baseUrl}/`,
-      Origin: baseUrl,
-      ...(item.headers || {}),
-    };
-
-    const stremioStream = {
-      name: `${providerName} · ${quality}`,
-      title: `${server}${item.lang ? ` · ${item.lang}` : ""}`,
-      url: streamUrl,
-      _qualityScore: scoreStreamQuality(quality, streamUrl),
-      behaviorHints: {
-        notWebReady: true,
-        proxyHeaders: { request: reqHeaders },
-      },
-    };
-
-    if (Array.isArray(item.subtitles) && item.subtitles.length > 0) {
-      stremioStream.subtitles = item.subtitles
-        .filter((s) => s?.url && /^https?:\/\//i.test(s.url))
-        .map((s, idx) => ({
-          id: s.id || `sub-${idx}`,
-          url: s.url,
-          lang: s.lang || s.language || s.label || "eng",
-        }));
-    }
-
-    streams.push(stremioStream);
-  }
-  return streams;
-}
-
-function extractInlineStreams(html, baseUrl, providerName) {
-  const found = new Set();
-  const re = /https?:\/\/[^\s"'<>\\]+\.(?:m3u8|mp4)(?:\?[^\s"'<>\\]*)?/gi;
-  let match;
-  while ((match = re.exec(html)) !== null) {
-    found.add(match[0].replace(/\\u0026/g, "&"));
-  }
-  const host = new URL(baseUrl).hostname;
-  return [...found]
-    .filter((url) => !isAdUrl(url))
-    .slice(0, 8)
-    .map((url, idx) => ({
-      name: `${providerName} · ${url.includes(".m3u8") ? "Auto" : `Stream ${idx + 1}`}`,
-      title: `${host} (${url.includes(".m3u8") ? "HLS" : "MP4"})`,
-      url,
-      _qualityScore: scoreStreamQuality(url.includes(".m3u8") ? "Auto" : "", url),
-      behaviorHints: {
-        notWebReady: true,
-        proxyHeaders: {
-          request: {
-            "User-Agent": USER_AGENT,
-            Referer: `${baseUrl}/`,
-            Origin: baseUrl,
-          },
-        },
-      },
-    }));
-}
-
-function pickBestSearchMatch(results, { title, year, mediaType, tmdbId }) {
-  const list = Array.isArray(results)
-    ? results
-    : Array.isArray(results?.results)
-      ? results.results
-      : Array.isArray(results?.data)
-        ? results.data
-        : [];
-  if (list.length === 0) return null;
-
-  const targetTitle = normalizeTitle(title);
-  let best = null;
-  let bestScore = -1;
-
-  for (const item of list) {
-    let score = 0;
-    const itemTmdb = String(item.tmdb_id || item.tmdbId || "");
-    if (tmdbId && itemTmdb === String(tmdbId)) score += 100;
-
-    const itemTitle = normalizeTitle(item.title || item.name || "");
-    if (targetTitle && itemTitle === targetTitle) score += 50;
-    else if (targetTitle && itemTitle.includes(targetTitle)) score += 25;
-
-    const itemYear = String(item.year || item.release_date || item.first_air_date || "").slice(0, 4);
-    if (year && itemYear === String(year)) score += 20;
-
-    const itemType = String(item.type || item.media_type || "").toLowerCase();
-    if (
-      (mediaType === "tv" && (itemType === "tv" || itemType === "series" || itemType === "show")) ||
-      (mediaType === "movie" && (itemType === "movie" || itemType === "film"))
-    ) {
-      score += 10;
-    }
-
-    if (score > bestScore) {
-      bestScore = score;
-      best = item;
-    }
-  }
-
-  if (!best || bestScore < 20) return null;
-  return {
-    siteId: String(best.id || best._id || best.site_id || ""),
-    siteSlug: String(best.slug || best.url_slug || best.id || ""),
+  const baseHeaders = {
+    "User-Agent": USER_AGENT,
+    Referer: `${embedOrigin}/`,
+    Origin: embedOrigin,
+    ...(payload.headers && typeof payload.headers === "object" ? payload.headers : {}),
   };
+
+  const subtitles = Array.isArray(payload.subtitles)
+    ? payload.subtitles
+        .filter((s) => s?.url && /^https?:\/\//i.test(s.url))
+        .map((s, i) => ({
+          id: s.id || `sub-${i}`,
+          url: s.url,
+          lang: s.lang || s.language || s.label || "en",
+        }))
+    : [];
+
+  const pushCandidate = (url, quality, itemHeaders = {}, streamType = "") => {
+    if (!url || !/^https?:\/\//i.test(url) || isAdUrl(url)) return;
+    const isHls =
+      streamType === "hls" ||
+      url.toLowerCase().includes(".m3u8") ||
+      url.toLowerCase().includes("/hls/") ||
+      url.toLowerCase().includes("master.txt");
+    const mergedHeaders = { ...baseHeaders, ...(itemHeaders || {}) };
+    const qLabel = quality && quality !== "auto" ? String(quality) : isHls ? "Auto HD" : "HD";
+
+    streams.push({
+      server: server.name,
+      name: `Cineby · ${server.name} (${qLabel})`,
+      title: `${server.name} · ${isHls ? "HLS" : "MP4"}`,
+      url,
+      isHls,
+      quality: qLabel,
+      headers: mergedHeaders,
+      ...(subtitles.length > 0 ? { subtitles } : {}),
+      _qualityScore: scoreStreamQuality(qLabel, url) + (isHls ? 10 : 0),
+      behaviorHints: {
+        notWebReady: true,
+        proxyHeaders: { request: mergedHeaders },
+      },
+    });
+  };
+
+  if (typeof payload.url === "string") {
+    pushCandidate(payload.url, payload.quality || "auto", payload.headers, payload.type);
+  }
+  const list = Array.isArray(payload.streams)
+    ? payload.streams
+    : Array.isArray(payload.sources)
+      ? payload.sources
+      : [];
+  for (const item of list) {
+    const u = item?.url || item?.file || item?.hls || item?.src;
+    pushCandidate(u, item?.quality || item?.language || "auto", item?.headers, item?.type);
+  }
+
+  return streams;
 }
 
 export class CinebyProvider {
@@ -268,27 +185,14 @@ export class CinebyProvider {
     this.tmdbProvider = tmdbProvider;
     this.cache = new Map();
     this.inFlight = new Map();
-    this.mirrorCooldownUntil = new Map();
+    this.serverCooldownUntil = new Map();
     this.failedStreamUrls = new Map();
-  }
-
-  reportStreamFailure(url) {
-    if (!url) return;
-    const prev = this.failedStreamUrls.get(url) || 0;
-    this.failedStreamUrls.set(url, prev + 1);
-  }
-
-  #isMirrorCoolingDown(baseUrl) {
-    const until = this.mirrorCooldownUntil.get(baseUrl) || 0;
-    return Date.now() < until;
-  }
-
-  #markMirrorRateLimited(baseUrl, retryAfterHeader = "") {
-    const parsedSec = Number(retryAfterHeader);
-    const delayMs = Number.isFinite(parsedSec) && parsedSec > 0
-      ? Math.min(300_000, parsedSec * 1000)
-      : RATE_LIMIT_COOLDOWN_MS;
-    this.mirrorCooldownUntil.set(baseUrl, Date.now() + delayMs);
+    this.runtime = {
+      embedOrigin: DEFAULT_EMBED_ORIGIN,
+      apiOrigin: DEFAULT_API_ORIGIN,
+      cipherKey: DEFAULT_CIPHER_KEY,
+      refreshedAt: 0,
+    };
   }
 
   get config() {
@@ -296,64 +200,97 @@ export class CinebyProvider {
   }
 
   get enabled() {
-    return Boolean(this.config?.enabled);
+    return Boolean(this.config?.enabled ?? true);
   }
 
-  async #fetchWithTimeout(url, baseUrl, timeoutMs, extraHeaders = {}) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
-    try {
-      return await fetch(url, {
-        method: "GET",
-        redirect: "follow",
-        signal: controller.signal,
-        headers: {
-          "User-Agent": USER_AGENT,
-          Accept: "application/json, text/html;q=0.9, */*;q=0.8",
-          Referer: `${baseUrl}/`,
-          Origin: baseUrl,
-          ...extraHeaders,
-        },
-      });
-    } finally {
-      clearTimeout(timer);
+  reportStreamFailure(url) {
+    if (!url) return;
+    this.failedStreamUrls.set(url, (this.failedStreamUrls.get(url) || 0) + 1);
+  }
+
+  /**
+   * Dynamically discovers the current embed origin, API origin, and v2 cipher key
+   * from the live Cineby frontend & embed chunks so domain/key rotations self-heal.
+   */
+  async refreshRuntimeConfig({ force = false } = {}) {
+    if (!force && Date.now() - this.runtime.refreshedAt < RUNTIME_CONFIG_TTL_MS) {
+      return this.runtime;
     }
+
+    try {
+      const mirrors = this.domainManager.getHealthyDomains(this.id);
+      let embedOrigin = this.runtime.embedOrigin;
+
+      // 1. Discover embed origin from active Cineby Watch bundle
+      for (const mirror of mirrors.slice(0, 3)) {
+        try {
+          const homeHtml = await (await fetch(mirror, {
+            headers: { "User-Agent": USER_AGENT },
+            signal: AbortSignal.timeout(5000),
+          })).text();
+          const mainScript = homeHtml.match(/src="(\/assets\/main-[^"]+\.js)"/)?.[1];
+          if (!mainScript) continue;
+          const mainJs = await (await fetch(`${mirror}${mainScript}`, {
+            headers: { "User-Agent": USER_AGENT },
+            signal: AbortSignal.timeout(5000),
+          })).text();
+          const watchChunk = mainJs.match(/Watch-[A-Za-z0-9_-]+\.js/)?.[0];
+          if (!watchChunk) continue;
+          const watchJs = await (await fetch(`${mirror}/assets/${watchChunk}`, {
+            headers: { "User-Agent": USER_AGENT },
+            signal: AbortSignal.timeout(5000),
+          })).text();
+          const foundEmbed = watchJs.match(/="(https:\/\/[a-z0-9.-]+)"\s*;function\s+\w+\([^)]*\)\{try\{const\{hostname/)?.[1];
+          if (foundEmbed) {
+            embedOrigin = foundEmbed;
+            break;
+          }
+        } catch {
+          // try next mirror
+        }
+      }
+
+      // 2. Discover API origin + cipher key from embed Next.js chunks
+      const embedHtml = await (await fetch(`${embedOrigin}/movie/550`, {
+        headers: { "User-Agent": USER_AGENT, Referer: `${mirrors[0] || "https://cineby.tech"}/` },
+        signal: AbortSignal.timeout(6000),
+      })).text();
+      const chunkMatches = [...embedHtml.matchAll(/\/_next\/static\/chunks\/[a-f0-9]+\.js/g)].map((m) => m[0]);
+      for (const chunkPath of [...new Set(chunkMatches)].slice(0, 12)) {
+        try {
+          const js = await (await fetch(`${embedOrigin}${chunkPath}`, {
+            headers: { "User-Agent": USER_AGENT },
+            signal: AbortSignal.timeout(5000),
+          })).text();
+          if (!js.includes("decryptCipherResponse")) continue;
+          const m = js.match(/let\s+\w+="([A-Za-z0-9_-]{32,64})",\w+="(https:\/\/[^"]+)"/);
+          if (m) {
+            this.runtime = {
+              embedOrigin,
+              apiOrigin: m[2].replace(/\/+$/, ""),
+              cipherKey: m[1],
+              refreshedAt: Date.now(),
+            };
+            return this.runtime;
+          }
+        } catch {
+          // continue
+        }
+      }
+      this.runtime.embedOrigin = embedOrigin;
+      this.runtime.refreshedAt = Date.now();
+    } catch {
+      this.runtime.refreshedAt = Date.now();
+    }
+
+    return this.runtime;
   }
 
   async #resolveIdentity(type, stremioId) {
     const parsed = parseStremioId(stremioId, type);
     if (!parsed) return null;
 
-    const identity = {
-      ...parsed,
-      title: "",
-      year: "",
-      siteId: "",
-      siteSlug: "",
-      preferredEndpoint: "",
-      preferredDomain: "",
-    };
-
-    // Check existing SQLite media-to-domain correlation first
-    const binding =
-      this.db?.getMediaBinding(this.id, identity.canonicalContentId) ||
-      this.db?.findMediaBindingByExternalId(this.id, {
-        tmdbId: identity.tmdbId,
-        imdbId: identity.imdbId,
-      });
-
-    if (binding) {
-      if (!identity.tmdbId && binding.tmdb_id) identity.tmdbId = binding.tmdb_id;
-      if (!identity.imdbId && binding.imdb_id) identity.imdbId = binding.imdb_id;
-      identity.title = binding.title || "";
-      identity.year = binding.year || "";
-      identity.siteId = binding.site_id || "";
-      identity.siteSlug = binding.site_slug || "";
-      identity.preferredEndpoint = binding.endpoint_profile || "";
-      identity.preferredDomain = binding.domain || "";
-    }
-
-    // Resolve IMDb -> TMDB via TMDB catalog provider if enabled
+    const identity = { ...parsed };
     if (!identity.tmdbId && identity.imdbId && this.tmdbProvider?.enabled) {
       const hit = await this.tmdbProvider.findByImdbId(identity.imdbId, type).catch(() => null);
       if (hit) {
@@ -361,108 +298,45 @@ export class CinebyProvider {
         identity.mediaType = hit.mediaType;
       }
     }
-
-    // Enrich title + year from TMDB for Tier 2 search correlation if needed
-    if (!identity.title && identity.tmdbId && this.tmdbProvider?.enabled) {
-      const meta = await this.tmdbProvider
-        .getMeta(`tmdb:${identity.mediaType}:${identity.tmdbId}`, type)
-        .catch(() => null);
-      if (meta) {
-        identity.title = meta.name || "";
-        identity.year = meta.releaseInfo || "";
-      }
-    }
-
     return identity;
   }
 
-  async #searchMirrorForSlug(baseUrl, identity, cfg) {
-    if (!identity.title) return null;
-    const searchTemplates = Array.isArray(cfg.searchEndpoints) && cfg.searchEndpoints.length > 0
-      ? cfg.searchEndpoints
-      : DEFAULT_SEARCH_ENDPOINTS;
-    const timeoutMs = cfg.timeoutMs || 6000;
+  async #queryServer(server, identity, runtime) {
+    const coolUntil = this.serverCooldownUntil.get(server.id) || 0;
+    if (Date.now() < coolUntil) return [];
 
-    for (const tpl of searchTemplates) {
-      const relPath = interpolateTemplate(tpl, identity);
-      if (!relPath) continue;
-      const targetUrl = relPath.startsWith("http")
-        ? relPath
-        : `${baseUrl}${relPath.startsWith("/") ? relPath : `/${relPath}`}`;
-      try {
-        const res = await this.#fetchWithTimeout(targetUrl, baseUrl, timeoutMs, cfg.headers);
-        if (!res.ok) continue;
-        const data = await res.json();
-        const match = pickBestSearchMatch(data, identity);
-        if (match && (match.siteId || match.siteSlug)) {
-          return match;
-        }
-      } catch {
-        // Try next search endpoint
-      }
-    }
-    return null;
-  }
+    const tpl = identity.mediaType === "tv" ? server.tvPath : server.moviePath;
+    const path = tpl
+      .replace(/\{tmdbId\}/g, encodeURIComponent(identity.tmdbId))
+      .replace(/\{season\}/g, encodeURIComponent(String(identity.season ?? 1)))
+      .replace(/\{episode\}/g, encodeURIComponent(String(identity.episode ?? 1)));
 
-  async #tryEndpoint(baseUrl, endpointTemplate, identity, cfg) {
-    const relPath = interpolateTemplate(endpointTemplate, identity);
-    if (!relPath) return [];
-    const targetUrl = relPath.startsWith("http")
-      ? relPath
-      : `${baseUrl}${relPath.startsWith("/") ? relPath : `/${relPath}`}`;
-    const timeoutMs = cfg.timeoutMs || 8000;
-    const providerName = cfg.name || "Cineby";
-
+    const url = withNonceUrl(`${runtime.apiOrigin}${path}`);
     try {
-      const res = await this.#fetchWithTimeout(targetUrl, baseUrl, timeoutMs, cfg.headers);
+      const res = await fetch(url, {
+        headers: {
+          "User-Agent": USER_AGENT,
+          Referer: `${runtime.embedOrigin}/`,
+          Origin: runtime.embedOrigin,
+          Accept: "application/json",
+        },
+        signal: AbortSignal.timeout(7000),
+      });
       if (res.status === 429 || res.status === 503) {
-        this.#markMirrorRateLimited(baseUrl, res.headers.get("retry-after") || "");
+        const retrySec = Number(res.headers.get("retry-after") || 0);
+        this.serverCooldownUntil.set(
+          server.id,
+          Date.now() + (retrySec > 0 ? Math.min(300_000, retrySec * 1000) : RATE_LIMIT_COOLDOWN_MS)
+        );
         return [];
       }
       if (!res.ok) return [];
-      const contentType = (res.headers.get("content-type") || "").toLowerCase();
-      const body = await res.text();
 
-      if (contentType.includes("application/json") || body.trim().startsWith("{") || body.trim().startsWith("[")) {
-        try {
-          return normalizeJsonStreams(JSON.parse(body), baseUrl, providerName);
-        } catch {
-          return extractInlineStreams(body, baseUrl, providerName);
-        }
-      }
-      return extractInlineStreams(body, baseUrl, providerName);
+      const json = await res.json();
+      const decrypted = decryptCipherPayload(json, runtime.cipherKey);
+      return extractStreamsFromDecrypted(decrypted, server, runtime.embedOrigin);
     } catch {
       return [];
-    }
-  }
-
-  async getStreams(type, stremioId, { proxyBaseUrl = "" } = {}) {
-    if (!this.enabled) return [];
-
-    const identity = await this.#resolveIdentity(type, stremioId);
-    if (!identity || (!identity.tmdbId && !identity.imdbId && !identity.title)) {
-      return [];
-    }
-
-    const cacheKey = `${identity.mediaType}:${identity.tmdbId || identity.imdbId}:${identity.season ?? 0}:${identity.episode ?? 0}`;
-    const cached = this.cache.get(cacheKey);
-    if (cached && Date.now() < cached.expiresAt) {
-      return this.#finalizeStreams(cached.streams, { proxyBaseUrl });
-    }
-
-    // Coalesce concurrent requests for the same title/episode to avoid rate limits
-    if (this.inFlight.has(cacheKey)) {
-      const raw = await this.inFlight.get(cacheKey);
-      return this.#finalizeStreams(raw, { proxyBaseUrl });
-    }
-
-    const work = this.#fetchStreamsAcrossMirrors(identity, cacheKey);
-    this.inFlight.set(cacheKey, work);
-    try {
-      const raw = await work;
-      return this.#finalizeStreams(raw, { proxyBaseUrl });
-    } finally {
-      this.inFlight.delete(cacheKey);
     }
   }
 
@@ -473,6 +347,7 @@ export class CinebyProvider {
       if (!s?.url || (adBlockEnabled && isAdUrl(s.url))) continue;
       if (!deduped.has(s.url)) deduped.set(s.url, s);
     }
+
     const ranked = [...deduped.values()].sort((a, b) => {
       const failA = this.failedStreamUrls.get(a.url) || 0;
       const failB = this.failedStreamUrls.get(b.url) || 0;
@@ -482,13 +357,14 @@ export class CinebyProvider {
 
     return ranked.map((s) => {
       const { _qualityScore, ...clean } = s;
-      if (adBlockEnabled && proxyBaseUrl && clean.url.toLowerCase().includes(".m3u8")) {
-        const reqHeaders = clean.behaviorHints?.proxyHeaders?.request || {};
+      if (adBlockEnabled && proxyBaseUrl && clean.isHls) {
+        const reqHeaders = clean.headers || clean.behaviorHints?.proxyHeaders?.request || {};
         const params = new URLSearchParams({ url: clean.url });
         if (reqHeaders.Referer) params.set("referer", reqHeaders.Referer);
         if (reqHeaders.Origin) params.set("origin", reqHeaders.Origin);
         return {
           ...clean,
+          directUrl: clean.url,
           url: `${proxyBaseUrl}?${params.toString()}`,
         };
       }
@@ -496,112 +372,76 @@ export class CinebyProvider {
     });
   }
 
-  async #fetchStreamsAcrossMirrors(identity, cacheKey) {
-    const cfg = this.config || {};
-    const configuredTemplates =
-      identity.mediaType === "tv"
-        ? cfg.tvEndpoints || (cfg.tvEndpoint ? [cfg.tvEndpoint] : DEFAULT_TV_ENDPOINTS)
-        : cfg.movieEndpoints || (cfg.movieEndpoint ? [cfg.movieEndpoint] : DEFAULT_MOVIE_ENDPOINTS);
+  async getStreams(type, stremioId, { proxyBaseUrl = "" } = {}) {
+    if (!this.enabled) return [];
 
-    const orderedTemplates = [...new Set([
-      ...(identity.preferredEndpoint ? [identity.preferredEndpoint] : []),
-      ...configuredTemplates,
-    ])];
+    const identity = await this.#resolveIdentity(type, stremioId);
+    if (!identity || !identity.tmdbId) return [];
 
-    const healthyMirrors = this.domainManager
-      .getHealthyDomains(this.id)
-      .filter((m) => !this.#isMirrorCoolingDown(m.replace(/\/+$/, "")));
-
-    const orderedMirrors =
-      identity.preferredDomain && healthyMirrors.includes(identity.preferredDomain)
-        ? [identity.preferredDomain, ...healthyMirrors.filter((m) => m !== identity.preferredDomain)]
-        : healthyMirrors;
-
-    const collected = [];
-    const maxMirrorsToCollect = 3;
-    let mirrorsUsed = 0;
-
-    for (const mirror of orderedMirrors) {
-      if (mirrorsUsed >= maxMirrorsToCollect && collected.length >= 3) break;
-      const baseUrl = mirror.replace(/\/+$/, "");
-      let mirrorStreams = [];
-
-      // Tier 1: Direct canonical ID & cached slug endpoints
-      for (const tpl of orderedTemplates) {
-        const streams = await this.#tryEndpoint(baseUrl, tpl, identity, cfg);
-        if (streams.length > 0) {
-          mirrorStreams = streams;
-          this.db?.upsertMediaBinding({
-            providerId: this.id,
-            contentId: identity.canonicalContentId,
-            mediaType: identity.mediaType,
-            tmdbId: identity.tmdbId,
-            imdbId: identity.imdbId,
-            title: identity.title,
-            year: identity.year,
-            domain: baseUrl,
-            siteId: identity.siteId,
-            siteSlug: identity.siteSlug,
-            endpointProfile: tpl,
-          });
-          break;
-        }
-      }
-
-      // Tier 2: Dynamic title/year search to correlate site-specific slug/ID on this mirror
-      if (mirrorStreams.length === 0) {
-        const searchMatch = await this.#searchMirrorForSlug(baseUrl, identity, cfg);
-        if (searchMatch) {
-          identity.siteId = searchMatch.siteId || identity.siteId;
-          identity.siteSlug = searchMatch.siteSlug || identity.siteSlug;
-          for (const tpl of orderedTemplates) {
-            if (!tpl.includes("{siteId}") && !tpl.includes("{siteSlug}")) continue;
-            const streams = await this.#tryEndpoint(baseUrl, tpl, identity, cfg);
-            if (streams.length > 0) {
-              mirrorStreams = streams;
-              this.db?.upsertMediaBinding({
-                providerId: this.id,
-                contentId: identity.canonicalContentId,
-                mediaType: identity.mediaType,
-                tmdbId: identity.tmdbId,
-                imdbId: identity.imdbId,
-                title: identity.title,
-                year: identity.year,
-                domain: baseUrl,
-                siteId: identity.siteId,
-                siteSlug: identity.siteSlug,
-                endpointProfile: tpl,
-              });
-              break;
-            }
-          }
-        }
-      }
-
-      if (mirrorStreams.length > 0) {
-        mirrorsUsed += 1;
-        collected.push(...mirrorStreams);
-      }
+    const cacheKey = `${identity.mediaType}:${identity.tmdbId}:${identity.season ?? 0}:${identity.episode ?? 0}`;
+    const cached = this.cache.get(cacheKey);
+    if (cached && Date.now() < cached.expiresAt) {
+      return this.#finalizeStreams(cached.streams, { proxyBaseUrl });
     }
 
-    if (collected.length > 0) {
-      this.cache.set(cacheKey, { streams: collected, expiresAt: Date.now() + STREAM_CACHE_TTL_MS });
+    if (this.inFlight.has(cacheKey)) {
+      const raw = await this.inFlight.get(cacheKey);
+      return this.#finalizeStreams(raw, { proxyBaseUrl });
+    }
+
+    const work = (async () => {
+      // Query top servers in parallel for instant playback startup
+      let runtime = this.runtime;
+      const results = await Promise.all(
+        BACKEND_SERVERS.map((srv) => this.#queryServer(srv, identity, runtime))
+      );
+      let collected = results.flat();
+
+      // Self-heal: if zero streams returned, refresh embed origin + API host + cipher key and retry once
+      if (collected.length === 0) {
+        runtime = await this.refreshRuntimeConfig({ force: true });
+        const retryResults = await Promise.all(
+          BACKEND_SERVERS.slice(0, 4).map((srv) => this.#queryServer(srv, identity, runtime))
+        );
+        collected = retryResults.flat();
+      }
+
+      if (collected.length > 0) {
+        this.db?.upsertMediaBinding({
+          providerId: this.id,
+          contentId: identity.canonicalContentId,
+          mediaType: identity.mediaType,
+          tmdbId: identity.tmdbId,
+          imdbId: identity.imdbId,
+          domain: runtime.apiOrigin,
+          endpointProfile: collected[0].server || "beta",
+        });
+        this.cache.set(cacheKey, { streams: collected, expiresAt: Date.now() + STREAM_CACHE_TTL_MS });
+      }
       return collected;
-    }
+    })();
 
-    this.db?.markMediaBindingFailed(this.id, identity.canonicalContentId);
-    return [];
+    this.inFlight.set(cacheKey, work);
+    try {
+      const raw = await work;
+      return this.#finalizeStreams(raw, { proxyBaseUrl });
+    } finally {
+      this.inFlight.delete(cacheKey);
+    }
   }
 
   async inspectCorrelation(type, stremioId) {
     const identity = await this.#resolveIdentity(type, stremioId);
     if (!identity) return null;
-    const binding = this.db?.getMediaBinding(this.id, identity.canonicalContentId) || null;
     return {
       identity,
+      runtime: {
+        embedOrigin: this.runtime.embedOrigin,
+        apiOrigin: this.runtime.apiOrigin,
+      },
       activeDomain: this.domainManager.getActiveDomain(this.id),
       healthyDomains: this.domainManager.getHealthyDomains(this.id),
-      binding,
+      binding: this.db?.getMediaBinding(this.id, identity.canonicalContentId) || null,
     };
   }
 }

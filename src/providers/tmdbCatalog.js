@@ -194,7 +194,31 @@ export class TmdbCatalogProvider {
       imdbRating: data.vote_average ? Number(data.vote_average).toFixed(1) : undefined,
       description: data.overview || "",
       genres: (data.genres || []).map((g) => g.name),
+      seasons: Array.isArray(data.seasons)
+        ? data.seasons
+            .filter((s) => s.season_number > 0)
+            .map((s) => ({
+              seasonNumber: s.season_number,
+              name: s.name || `Season ${s.season_number}`,
+              episodeCount: s.episode_count || 0,
+              poster: s.poster_path ? `${TMDB_IMG}/w500${s.poster_path}` : undefined,
+            }))
+        : [],
     };
+  }
+
+  async getSeasonEpisodes(tmdbId, seasonNumber = 1) {
+    if (!this.enabled) return [];
+    const data = await this.#fetch(`/tv/${encodeURIComponent(tmdbId)}/season/${Number(seasonNumber)}`);
+    return (data.episodes || []).map((ep) => ({
+      season: ep.season_number,
+      episode: ep.episode_number,
+      title: ep.name || `Episode ${ep.episode_number}`,
+      overview: ep.overview || "",
+      still: ep.still_path ? `${TMDB_IMG}/w780${ep.still_path}` : undefined,
+      airDate: ep.air_date || "",
+      runtime: ep.runtime || 0,
+    }));
   }
 
   async findByImdbId(imdbId, type = "movie") {

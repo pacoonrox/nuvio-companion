@@ -453,6 +453,172 @@ app.get("/api/calendar/upcoming", async (req, res) => {
 });
 
 // ---------------------------------------------------------------------------
+// Direct Cineby Native App Endpoints (Home, Discover, Search, Details, Play)
+// ---------------------------------------------------------------------------
+
+app.get("/api/home", async (req, res) => {
+  try {
+    const profileId = String(req.query.profileId || "default");
+    const allProgress = db.listProgress({ profileId, includeCompleted: false, limit: 40 });
+    const continueWatching = allProgress.filter((r) => r.position_sec > 5 || (r.season === 0 && r.episode === 0));
+    const nextUp = allProgress.filter((r) => (r.season > 0 || r.episode > 0) && r.position_sec <= 5);
+
+    let shelves = [];
+    let hero = null;
+    if (tmdbProvider.enabled) {
+      const [
+        popMovies,
+        popSeries,
+        upMovies,
+        upSeries,
+        appleTv,
+        netflix,
+        hbo,
+        paramount,
+        disney,
+      ] = await Promise.all([
+        tmdbProvider.getCatalog({ type: "movie", category: "popular" }).catch(() => []),
+        tmdbProvider.getCatalog({ type: "series", category: "popular" }).catch(() => []),
+        tmdbProvider.getCatalog({ type: "movie", category: "upcoming" }).catch(() => []),
+        tmdbProvider.getCatalog({ type: "series", category: "upcoming" }).catch(() => []),
+        tmdbProvider.getCatalog({ type: "series", networkId: CATALOG_NETWORKS["Apple TV+"] }).catch(() => []),
+        tmdbProvider.getCatalog({ type: "series", networkId: CATALOG_NETWORKS.Netflix }).catch(() => []),
+        tmdbProvider.getCatalog({ type: "series", networkId: CATALOG_NETWORKS.HBO }).catch(() => []),
+        tmdbProvider.getCatalog({ type: "series", networkId: CATALOG_NETWORKS["Paramount+"] }).catch(() => []),
+        tmdbProvider.getCatalog({ type: "series", networkId: CATALOG_NETWORKS["Disney+"] }).catch(() => []),
+      ]);
+      hero = popMovies.find((m) => m.background) || popSeries.find((m) => m.background) || null;
+      shelves = [
+        { id: "popular_movies", title: "Popular Movies", items: popMovies },
+        { id: "popular_series", title: "Popular Series", items: popSeries },
+        { id: "upcoming_movies", title: "Upcoming Movies", items: upMovies },
+        { id: "upcoming_series", title: "Upcoming Series", items: upSeries },
+        { id: "apple_tv", title: "Apple TV+", items: appleTv },
+        { id: "netflix", title: "Netflix", items: netflix },
+        { id: "hbo", title: "HBO", items: hbo },
+        { id: "paramount", title: "Paramount+", items: paramount },
+        { id: "disney", title: "Disney+", items: disney },
+      ].filter((s) => s.items.length > 0);
+    }
+
+    res.json({ hero, continueWatching, nextUp, shelves });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get("/api/discover/filters", (_req, res) => {
+  res.json({
+    studios: Object.keys(CATALOG_STUDIOS),
+    networks: Object.keys(CATALOG_NETWORKS),
+    movieGenres: Object.keys(MOVIE_GENRES),
+    tvGenres: Object.keys(TV_GENRES),
+  });
+});
+
+app.get("/api/discover/items", async (req, res) => {
+  try {
+    const kind = String(req.query.kind || "genre");
+    const type = String(req.query.type || "movie");
+    const name = String(req.query.name || "");
+    const skip = Number(req.query.skip || 0);
+    let items = [];
+    if (kind === "studio") {
+      items = await tmdbProvider.getCatalog({ type: "movie", category: "studio", genre: name, skip });
+    } else if (kind === "network") {
+      items = await tmdbProvider.getCatalog({ type: "series", category: "network", genre: name, skip });
+    } else {
+      items = await tmdbProvider.getCatalog({ type, genre: name, skip });
+    }
+    res.json({ kind, type, name, items });
+  } catch (err) {
+    res.status(500).json({ items: [], error: err.message });
+  }
+});
+
+app.get("/api/search", async (req, res) => {
+  try {
+    const q = String(req.query.q || "").trim();
+    if (!q || !tmdbProvider.enabled) return res.json({ query: q, movies: [], series: [] });
+    const [movies, series] = await Promise.all([
+      tmdbProvider.getCatalog({ type: "movie", search: q }).catch(() => []),
+      tmdbProvider.getCatalog({ type: "series", search: q }).catch(() => []),
+    ]);
+    res.json({ query: q, movies, series });
+  } catch (err) {
+    res.status(500).json({ movies: [], series: [], error: err.message });
+  }
+});
+
+app.get("/api/details/:type/:id", async (req, res) => {
+  try {
+    const type = req.params.type === "series" || req.params.type === "tv" ? "series" : "movie";
+    const rawId = decodeURIComponent(req.params.id);
+    const stremioId = rawId.startsWith("tmdb:") ? rawId : `tmdb:${type === "series" ? "tv" : "movie"}:${rawId}`;
+    const meta = await tmdbProvider.getMeta(stremioId, type);
+    if (!meta) return res.status(404).json({ error: "Not found" });
+
+    const profileId = String(req.query.profileId || "default");
+    let episodes = [];
+    let seriesProgress = null;
+    let resume = null;
+
+    if (type === "series") {
+      seriesProgress = db.getSeriesProgress(meta.id, { profileId });
+      const targetSeason = Number(req.query.season || seriesProgress?.resume?.season || meta.seasons?.[0]?.seasonNumber || 1);
+      const tmdbNum = meta.id.split(":")[2];
+      episodes = await tmdbProvider.getSeasonEpisodes(tmdbNum, targetSeason).catch(() => []);
+      resume = seriesProgress?.resume || null;
+    } else {
+      resume = db.getProgress(meta.id, { profileId, season: 0, episode: 0 });
+    }
+
+    res.json({ meta, episodes, resume, seriesProgress });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get("/api/play/:type/:id", async (req, res) => {
+  try {
+    const type = req.params.type === "series" || req.params.type === "tv" ? "series" : "movie";
+    const rawId = decodeURIComponent(req.params.id);
+    const season = req.query.season ? Number(req.query.season) : null;
+    const episode = req.query.episode ? Number(req.query.episode) : null;
+    const profileId = String(req.query.profileId || "default");
+
+    let lookupId = rawId;
+    if (type === "series" && season && episode && !rawId.includes(`:${season}:${episode}`)) {
+      lookupId = `${rawId}:${season}:${episode}`;
+    }
+
+    const hostHeader = req.get("host") || `localhost:${PORT}`;
+    const proxyBaseUrl = `${req.protocol}://${hostHeader}/proxy/hls`;
+    const streams = await cinebyProvider.getStreams(type, lookupId, { proxyBaseUrl });
+
+    const canonicalId = rawId.startsWith("tmdb:")
+      ? rawId.split(":").slice(0, 3).join(":")
+      : `tmdb:${type === "series" ? "tv" : "movie"}:${rawId}`;
+    const progress = db.getProgress(canonicalId, {
+      profileId,
+      season: season || 0,
+      episode: episode || 0,
+    });
+
+    res.json({
+      contentId: canonicalId,
+      type,
+      season: season || 0,
+      episode: episode || 0,
+      resumePositionSec: progress && !progress.completed ? progress.position_sec : 0,
+      streams,
+    });
+  } catch (err) {
+    res.status(500).json({ streams: [], error: err.message });
+  }
+});
+
+// ---------------------------------------------------------------------------
 // Provider & Domain-Rotation Management API
 // ---------------------------------------------------------------------------
 
