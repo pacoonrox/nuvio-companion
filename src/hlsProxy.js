@@ -1,4 +1,30 @@
 import { Readable } from "node:stream";
+import { spawn } from "node:child_process";
+import crypto from "node:crypto";
+
+// Short-URL token store for Tizen 5.0 AVPlay (avoids long query strings & remuxes fMP4 -> MPEG-TS)
+const tsTokenStore = new Map();
+const initBufCache = new Map();
+
+function putTsToken(entry) {
+  if (tsTokenStore.size > 6000) {
+    const firstKey = tsTokenStore.keys().next().value;
+    if (firstKey) tsTokenStore.delete(firstKey);
+  }
+  const id = crypto.randomBytes(6).toString("base64url");
+  tsTokenStore.set(id, { ...entry, ts: Date.now() });
+  return id;
+}
+
+function getTsToken(id) {
+  const entry = tsTokenStore.get(id);
+  if (!entry) return null;
+  if (Date.now() - entry.ts > 45 * 60 * 1000) {
+    tsTokenStore.delete(id);
+    return null;
+  }
+  return entry;
+}
 
 /**
  * Lightweight HLS (.m3u8) Ad-Stripping & Apple AVPlayer Compatibility Proxy.
@@ -60,22 +86,41 @@ function resolveUrl(base, rel) {
 export function cleanHlsPlaylist(
   playlistText,
   playlistUrl,
-  { proxyBaseUrl = "", segProxyBaseUrl = "", referer = "", origin = "", proxyAllSegments = false } = {}
+  { proxyBaseUrl = "", segProxyBaseUrl = "", tsProxyBaseUrl = "", referer = "", origin = "", proxyAllSegments = false, remuxTs = false } = {}
 ) {
   const lines = String(playlistText || "").split(/\r?\n/);
-  const hasFmp4Map = lines.some((l) => l.trim().startsWith("#EXT-X-MAP:"));
+  let fmp4InitUrl = "";
+  for (const l of lines) {
+    const t = l.trim();
+    if (t.startsWith("#EXT-X-MAP:")) {
+      const m = t.match(/URI="([^"]+)"/);
+      if (m) fmp4InitUrl = resolveUrl(playlistUrl, m[1]);
+      break;
+    }
+  }
+  const hasFmp4Map = !!fmp4InitUrl;
+  const doRemuxTs = !!(remuxTs && tsProxyBaseUrl && hasFmp4Map);
   const out = [];
   let skippingAdSegment = false;
   let inAdDiscontinuity = false;
 
   const wrapVariant = (absUrl) => {
     if (!proxyBaseUrl) return absUrl;
+    if (remuxTs) {
+      const id = putTsToken({ kind: "hls", url: absUrl, referer, origin, remuxTs: true });
+      return `${proxyBaseUrl}/v-${id}.m3u8`;
+    }
     const params = new URLSearchParams({ url: absUrl });
     if (referer) params.set("referer", referer);
     if (origin) params.set("origin", origin);
     if (proxyAllSegments) params.set("cors", "1");
     const base = proxyBaseUrl.endsWith(".m3u8") ? proxyBaseUrl : `${proxyBaseUrl}/index.m3u8`;
     return `${base}?${params.toString()}`;
+  };
+
+  const wrapTsSegment = (absUrl) => {
+    const id = putTsToken({ kind: "seg", initUrl: fmp4InitUrl, url: absUrl, referer, origin });
+    return `${tsProxyBaseUrl}/${id}.ts`;
   };
 
   const wrapSegment = (absUrl, filename) => {
@@ -130,6 +175,14 @@ export function cleanHlsPlaylist(
     if (inAdDiscontinuity) continue;
 
     if (trimmed.startsWith("#")) {
+      if (doRemuxTs && trimmed.startsWith("#EXT-X-MAP:")) {
+        // MPEG-TS segments include SPS/PPS inline; omit fMP4 init map
+        continue;
+      }
+      if (doRemuxTs && trimmed.startsWith("#EXT-X-VERSION:")) {
+        out.push("#EXT-X-VERSION:3");
+        continue;
+      }
       if (trimmed.startsWith("#EXTINF:")) {
         const nextLine = (lines[i + 1] || "").trim();
         if (nextLine && !nextLine.startsWith("#") && isAdUrl(resolveUrl(playlistUrl, nextLine))) {
@@ -166,6 +219,8 @@ export function cleanHlsPlaylist(
 
     if (absUrl.toLowerCase().includes(".m3u8")) {
       out.push(wrapVariant(absUrl));
+    } else if (doRemuxTs) {
+      out.push(wrapTsSegment(absUrl));
     } else if (segProxyBaseUrl && (proxyAllSegments || needsSegmentProxy(absUrl))) {
       // Rewrite disguised segment URLs (and all segments when cors=1 for web/Tizen clients)
       // so players always receive valid MIME types + Access-Control-Allow-Origin: *.
@@ -179,7 +234,22 @@ export function cleanHlsPlaylist(
 }
 
 export async function handleHlsProxyRequest(req, res) {
-  const targetUrl = String(req.query.url || "").trim();
+  let targetUrl = String(req.query.url || "").trim();
+  let referer = String(req.query.referer || "").trim();
+  let origin = String(req.query.origin || "").trim();
+  let remuxTs = String(req.query.ts || "") === "1";
+
+  // Resolve short-token child playlist URLs (/proxy/hls/v-<id>.m3u8)
+  const fname = String(req.params.filename || "");
+  if (!targetUrl && fname.startsWith("v-") && fname.endsWith(".m3u8")) {
+    const tok = getTsToken(fname.slice(2, -5));
+    if (!tok) return res.status(410).send("Expired playlist token");
+    targetUrl = tok.url;
+    referer = tok.referer || "";
+    origin = tok.origin || "";
+    remuxTs = !!tok.remuxTs;
+  }
+
   if (!/^https?:\/\//i.test(targetUrl)) {
     return res.status(400).send("Invalid url parameter");
   }
@@ -187,8 +257,6 @@ export async function handleHlsProxyRequest(req, res) {
     return res.status(204).end();
   }
 
-  const referer = String(req.query.referer || "").trim();
-  const origin = String(req.query.origin || "").trim();
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 10_000);
 
@@ -212,13 +280,16 @@ export async function handleHlsProxyRequest(req, res) {
     const hostHeader = req.get("host") || "localhost:7080";
     const proxyBaseUrl = `${req.protocol}://${hostHeader}/proxy/hls`;
     const segProxyBaseUrl = `${req.protocol}://${hostHeader}/proxy/seg`;
+    const tsProxyBaseUrl = `${req.protocol}://${hostHeader}/proxy/seg-ts`;
     const proxyAllSegments = String(req.query.cors || "") === "1";
     const cleaned = cleanHlsPlaylist(text, upstream.url || targetUrl, {
       proxyBaseUrl,
       segProxyBaseUrl,
+      tsProxyBaseUrl,
       referer,
       origin,
       proxyAllSegments,
+      remuxTs,
     });
 
     res.setHeader("Content-Type", "application/vnd.apple.mpegurl");
@@ -287,6 +358,82 @@ export async function handleSegmentProxyRequest(req, res) {
     nodeStream.pipe(res);
   } catch {
     if (!res.headersSent) res.status(502).end();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchBufferWithHeaders(url, headers, signal) {
+  const resp = await fetch(url, { method: "GET", redirect: "follow", signal, headers });
+  if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+  return Buffer.from(await resp.arrayBuffer());
+}
+
+/**
+ * Lossless fMP4 (init.mp4 + seg.m4s) -> MPEG-TS (.ts) remux for Samsung Tizen 5.0 AVPlay 4K.
+ * Uses ffmpeg -c copy (zero re-encoding, ~40ms per 4K segment, preserves PTS/DTS timestamps).
+ */
+export async function handleTsRemuxSegmentRequest(req, res) {
+  const rawName = String(req.params.filename || "");
+  const tokenId = rawName.endsWith(".ts") ? rawName.slice(0, -3) : rawName;
+  const tok = getTsToken(tokenId);
+  if (!tok || !tok.initUrl || !tok.url) {
+    return res.status(410).end();
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 25_000);
+  let ff = null;
+
+  req.on("close", () => {
+    if (!res.writableEnded) {
+      controller.abort();
+      if (ff) try { ff.kill("SIGKILL"); } catch {}
+    }
+  });
+
+  try {
+    const headers = { "User-Agent": USER_AGENT, Accept: "*/*" };
+    if (tok.referer) headers.Referer = tok.referer;
+    if (tok.origin) headers.Origin = tok.origin;
+
+    // Cache init.mp4 in memory for 10 minutes (only ~1.2 KB)
+    let initEntry = initBufCache.get(tok.initUrl);
+    let initBuf = initEntry && (Date.now() - initEntry.ts < 10 * 60 * 1000) ? initEntry.buf : null;
+    const [resolvedInit, segBuf] = await Promise.all([
+      initBuf ? Promise.resolve(initBuf) : fetchBufferWithHeaders(tok.initUrl, headers, controller.signal),
+      fetchBufferWithHeaders(tok.url, headers, controller.signal),
+    ]);
+    if (!initBuf) {
+      if (initBufCache.size > 200) initBufCache.clear();
+      initBufCache.set(tok.initUrl, { buf: resolvedInit, ts: Date.now() });
+    }
+
+    const combined = Buffer.concat([resolvedInit, segBuf]);
+    ff = spawn("ffmpeg", [
+      "-hide_banner",
+      "-loglevel", "error",
+      "-f", "mp4",
+      "-i", "pipe:0",
+      "-c", "copy",
+      "-bsf:v", "h264_mp4toannexb",
+      "-f", "mpegts",
+      "-mpegts_copyts", "1",
+      "pipe:1",
+    ], { stdio: ["pipe", "pipe", "pipe"] });
+
+    res.setHeader("Content-Type", "video/mp2t");
+    res.setHeader("Cache-Control", "public, max-age=3600");
+
+    ff.stdout.pipe(res);
+    ff.on("error", () => {
+      if (!res.headersSent) res.status(502).end();
+      else if (!res.writableEnded) res.end();
+    });
+    ff.stdin.on("error", () => {});
+    ff.stdin.end(combined);
+  } catch (err) {
+    if (!res.headersSent) res.status(502).send(String(err?.message || err));
   } finally {
     clearTimeout(timer);
   }
