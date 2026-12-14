@@ -455,4 +455,77 @@ export class TmdbCatalogProvider {
 
     return events.sort((a, b) => a.releaseDate.localeCompare(b.releaseDate));
   }
+
+  /**
+   * Checks tracked TV series for newly-aired episodes that are newer than the user's
+   * latest watched episode so weekly/returning shows automatically pop into "Next Up".
+   */
+  async getNewlyAiredNextUp(trackedRows = []) {
+    if (!this.enabled) return [];
+    const today = todayIso();
+    // Group highest watched (season, episode) per series content_id
+    const bySeries = new Map();
+    for (const row of trackedRows) {
+      const cid = String(row.content_id || "");
+      const isTv = row.content_type === "series" || row.season > 0 || cid.startsWith("tmdb:tv:");
+      if (!cid || !isTv) continue;
+      const cur = bySeries.get(cid);
+      const isHigher =
+        !cur ||
+        row.season > cur.season ||
+        (row.season === cur.season && row.episode > cur.episode);
+      if (isHigher) bySeries.set(cid, row);
+    }
+
+    const candidates = [...bySeries.values()].slice(0, 20);
+    const results = await Promise.all(
+      candidates.map(async (row) => {
+        try {
+          const cid = String(row.content_id);
+          let tmdbId = "";
+          if (cid.startsWith("tmdb:")) {
+            const parts = cid.split(":");
+            tmdbId = parts[2] || parts[1] || "";
+          }
+          if (!tmdbId) return null;
+          const tv = await this.#fetch(`/tv/${tmdbId}`);
+          const last = tv.last_episode_to_air;
+          if (!last || !last.air_date || last.air_date > today) return null;
+
+          // If user hasn't watched this latest aired episode yet (or completed an earlier one), surface it!
+          const userDoneCurrent = Boolean(row.completed);
+          const isNewerThanUser =
+            last.season_number > row.season ||
+            (last.season_number === row.season && last.episode_number > row.episode);
+          if (!isNewerThanUser || !userDoneCurrent) return null;
+
+          // Next episode to watch is either (row.season, row.episode + 1) if same season, or last_episode_to_air
+          const nextSeason = last.season_number > row.season ? last.season_number : row.season;
+          const nextEpisode = last.season_number > row.season ? 1 : row.episode + 1;
+          return {
+            content_id: cid,
+            content_type: "series",
+            title: tv.name || row.title || cid,
+            poster: tv.backdrop_path
+              ? `${TMDB_IMG}/w780${tv.backdrop_path}`
+              : tv.poster_path
+                ? `${TMDB_IMG}/w500${tv.poster_path}`
+                : row.poster || "",
+            season: nextSeason,
+            episode: nextEpisode,
+            episode_title: nextSeason === last.season_number && nextEpisode === last.episode_number ? (last.name || "") : "",
+            position_sec: 0,
+            duration_sec: 0,
+            completed: 0,
+            device_name: "New Episode",
+            updated_at: Date.parse(last.air_date) || Date.now(),
+          };
+        } catch {
+          return null;
+        }
+      })
+    );
+
+    return results.filter(Boolean);
+  }
 }

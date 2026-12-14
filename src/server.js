@@ -531,35 +531,63 @@ const AVATAR_SHOW_GROUPS = [
   },
 ];
 
+const VIVID_ORIGINAL_AVATARS = [
+  { id: "vivid-fox", name: "Cyber Fox", file: "cyber-fox.jpg" },
+  { id: "vivid-astro", name: "Cosmic Astro", file: "cosmic-astronaut.jpg" },
+  { id: "vivid-cat", name: "Midnight Cat", file: "midnight-cat.jpg" },
+  { id: "vivid-robot", name: "Prismatic Bot", file: "prismatic-robot.jpg" },
+  { id: "vivid-shiba", name: "Samurai Shiba", file: "samurai-shiba.jpg" },
+  { id: "vivid-owl", name: "Aviator Owl", file: "aviator-owl.jpg" },
+];
+
 let avatarCatalogCache = { expiresAt: 0, groups: [] };
 
-app.get("/api/profiles/avatars", async (_req, res) => {
+async function buildStreamingAvatarGroups() {
+  if (avatarCatalogCache.groups.length > 0 && Date.now() < avatarCatalogCache.expiresAt) {
+    return avatarCatalogCache.groups;
+  }
+  const groups = [];
+  for (const grp of AVATAR_SHOW_GROUPS) {
+    const resolved = await Promise.all(
+      grp.shows.map(async (s) => {
+        try {
+          const meta = await tmdbProvider.getMeta(`tmdb:tv:${s.id}`, "series");
+          const img = meta?.poster || meta?.cast?.[0]?.profile || meta?.background;
+          if (!img) return null;
+          return { id: `${grp.category.toLowerCase()}-${s.id}`, name: s.name, url: img };
+        } catch {
+          return null;
+        }
+      })
+    );
+    const items = resolved.filter(Boolean);
+    if (items.length > 0) {
+      groups.push({ category: grp.category, items });
+    }
+  }
+  avatarCatalogCache = { groups, expiresAt: Date.now() + 6 * 60 * 60 * 1000 };
+  return groups;
+}
+
+// Pre-warm avatar catalog right after server boot so Account Editor opens instantly
+setTimeout(() => {
+  buildStreamingAvatarGroups().catch(() => {});
+}, 4000);
+
+app.get("/api/profiles/avatars", async (req, res) => {
   try {
-    if (avatarCatalogCache.groups.length > 0 && Date.now() < avatarCatalogCache.expiresAt) {
-      return res.json({ groups: avatarCatalogCache.groups });
-    }
-    const groups = [];
-    for (const grp of AVATAR_SHOW_GROUPS) {
-      const resolved = await Promise.all(
-        grp.shows.map(async (s) => {
-          try {
-            const meta = await tmdbProvider.getMeta(`tmdb:tv:${s.id}`, "series");
-            // Prefer poster or top cast portrait for crisp circular profile avatars
-            const img = meta?.poster || meta?.cast?.[0]?.profile || meta?.background;
-            if (!img) return null;
-            return { id: `${grp.category.toLowerCase()}-${s.id}`, name: s.name, url: img };
-          } catch {
-            return null;
-          }
-        })
-      );
-      const items = resolved.filter(Boolean);
-      if (items.length > 0) {
-        groups.push({ category: grp.category, items });
-      }
-    }
-    avatarCatalogCache = { groups, expiresAt: Date.now() + 6 * 60 * 60 * 1000 };
-    res.json({ groups });
+    const hostHeader = req.get("host") || `localhost:${PORT}`;
+    const origin = `${req.protocol}://${hostHeader}`;
+    const vividGroup = {
+      category: "Vivid Originals",
+      items: VIVID_ORIGINAL_AVATARS.map((a) => ({
+        id: a.id,
+        name: a.name,
+        url: `${origin}/avatars/${a.file}`,
+      })),
+    };
+    const streamingGroups = await buildStreamingAvatarGroups();
+    res.json({ groups: [vividGroup, ...streamingGroups] });
   } catch (err) {
     res.status(500).json({ groups: [], error: err.message });
   }
@@ -609,8 +637,14 @@ app.get("/api/home", async (req, res) => {
   try {
     const profileId = String(req.query.profileId || "default");
     const allProgress = db.listProgress({ profileId, includeCompleted: false, limit: 40 });
+    const allTracked = db.listProgress({ profileId, includeCompleted: true, limit: 80 });
     const continueWatching = allProgress.filter((r) => r.position_sec > 5 || (r.season === 0 && r.episode === 0));
-    const nextUp = allProgress.filter((r) => (r.season > 0 || r.episode > 0) && r.position_sec <= 5);
+    const baseNextUp = allProgress.filter((r) => (r.season > 0 || r.episode > 0) && r.position_sec <= 5);
+    const newlyAired = tmdbProvider.enabled
+      ? await tmdbProvider.getNewlyAiredNextUp(allTracked).catch(() => [])
+      : [];
+    const seenNext = new Set([...continueWatching.map((r) => r.content_id), ...baseNextUp.map((r) => r.content_id)]);
+    const nextUp = [...baseNextUp, ...newlyAired.filter((r) => !seenNext.has(r.content_id))];
 
     let shelves = [];
     let hero = null;
