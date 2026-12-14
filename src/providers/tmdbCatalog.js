@@ -181,19 +181,57 @@ export class TmdbCatalogProvider {
     const parts = stremioId.split(":");
     const mediaType = parts[1] === "tv" || type === "series" ? "tv" : "movie";
     const tmdbId = parts[2] || parts[1];
-    const data = await this.#fetch(`/${mediaType}/${tmdbId}`);
+    const data = await this.#fetch(`/${mediaType}/${tmdbId}`, {
+      append_to_response: "credits,content_ratings,release_dates,recommendations",
+    });
+
+    let certification = "";
+    if (mediaType === "tv") {
+      const us = (data.content_ratings?.results || []).find((r) => r.iso_3166_1 === "US");
+      certification = us?.rating || data.content_ratings?.results?.[0]?.rating || "";
+    } else {
+      const us = (data.release_dates?.results || []).find((r) => r.iso_3166_1 === "US");
+      const rel = (us?.release_dates || []).find((r) => r.certification);
+      certification = rel?.certification || "";
+    }
+
+    const runtimeMin = data.runtime || data.episode_run_time?.[0] || 0;
+    const cast = (data.credits?.cast || []).slice(0, 12).map((c) => ({
+      id: c.id,
+      name: c.name || "",
+      character: c.character || "",
+      profile: c.profile_path ? `${TMDB_IMG}/w185${c.profile_path}` : undefined,
+    }));
+
+    const director =
+      mediaType === "tv"
+        ? (data.created_by || []).map((c) => c.name).slice(0, 2).join(", ")
+        : (data.credits?.crew || [])
+            .filter((c) => c.job === "Director")
+            .map((c) => c.name)
+            .slice(0, 2)
+            .join(", ");
+
+    const recommendations = (data.recommendations?.results || [])
+      .slice(0, 12)
+      .map((item) => this.#mapCatalogItem(item, item.media_type === "tv" ? "tv" : mediaType));
 
     return {
       id: `tmdb:${mediaType}:${data.id}`,
       type: mediaType === "tv" ? "series" : "movie",
       name: data.title || data.name,
+      tagline: data.tagline || undefined,
+      certification: certification || undefined,
+      director: director || undefined,
       poster: data.poster_path ? `${TMDB_IMG}/w500${data.poster_path}` : undefined,
       background: data.backdrop_path ? `${TMDB_IMG}/w1280${data.backdrop_path}` : undefined,
       releaseInfo: (data.release_date || data.first_air_date || "").slice(0, 4) || undefined,
-      runtime: data.runtime ? `${data.runtime} min` : undefined,
+      runtime: runtimeMin ? `${runtimeMin} min` : undefined,
       imdbRating: data.vote_average ? Number(data.vote_average).toFixed(1) : undefined,
       description: data.overview || "",
       genres: (data.genres || []).map((g) => g.name),
+      cast,
+      recommendations,
       seasons: Array.isArray(data.seasons)
         ? data.seasons
             .filter((s) => s.season_number > 0)
@@ -218,6 +256,7 @@ export class TmdbCatalogProvider {
       still: ep.still_path ? `${TMDB_IMG}/w780${ep.still_path}` : undefined,
       airDate: ep.air_date || "",
       runtime: ep.runtime || 0,
+      rating: ep.vote_average ? Number(ep.vote_average).toFixed(1) : undefined,
     }));
   }
 
