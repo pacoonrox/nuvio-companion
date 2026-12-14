@@ -12,7 +12,7 @@ import {
   TV_GENRES,
 } from "./providers/tmdbCatalog.js";
 import { CinebyProvider } from "./providers/cinebyProvider.js";
-import { handleHlsProxyRequest } from "./hlsProxy.js";
+import { handleHlsProxyRequest, handleSegmentProxyRequest } from "./hlsProxy.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(__dirname, "..");
@@ -343,6 +343,7 @@ app.get("/stream/:type/:id.json", async (req, res) => {
 });
 
 app.get("/proxy/hls", handleHlsProxyRequest);
+app.get("/proxy/seg/:filename", handleSegmentProxyRequest);
 
 app.post("/api/streams/report-failure", (req, res) => {
   const url = String(req.body?.url || "");

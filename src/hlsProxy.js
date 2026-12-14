@@ -1,14 +1,19 @@
+import { Readable } from "node:stream";
+
 /**
- * Lightweight HLS (.m3u8) Ad-Stripping & Header-Forwarding Proxy.
+ * Lightweight HLS (.m3u8) Ad-Stripping & Apple AVPlayer Compatibility Proxy.
  *
- * - Strips known ad-network segment URLs and SSAI ad discontinuity blocks
- *   (e.g. SCTE-35 / EXT-X-DATERANGE ad cues and ad-CDN discontinuity segments).
- * - Resolves relative playlist URLs to absolute URLs so Apple TV's native
- *   AetherEngine / MPVKit can stream video segments cleanly with full bandwidth.
+ * - Strips known ad-network segment URLs and SSAI ad discontinuity blocks.
+ * - Detects disguised segment URLs (.webp, .jpg, .js, .txt, .svg, etc.) and
+ *   rewrites them through /proxy/seg/ with proper Apple AVPlayer extensions
+ *   (.mp4 / .m4s / .ts) and MIME types (video/mp4, video/iso.segment, video/mp2t)
+ *   streamed zero-copy over LAN so tvOS AVPlayer never stalls on fake MIME types.
  */
 
 const USER_AGENT =
   "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+const DISGUISED_EXT_RE = /\.(?:webp|jpe?g|png|gif|svg|js|txt|css|html?|ico|woff2?|bmp)(?:$|\?)/i;
 
 export const AD_URL_PATTERNS = [
   /doubleclick\.net/i,
@@ -43,15 +48,13 @@ function resolveUrl(base, rel) {
   }
 }
 
-/**
- * Cleans an HLS playlist (master or media):
- * - Drops ad-network segments and SCTE-35 ad cue markers.
- * - Drops #EXT-X-DISCONTINUITY blocks whose segments match ad URLs.
- * - Rewrites relative URIs to absolute URLs (and nests child .m3u8 playlists
- *   through proxyBaseUrl so ad-stripping applies to variant playlists too).
- */
-export function cleanHlsPlaylist(playlistText, playlistUrl, { proxyBaseUrl = "", referer = "", origin = "" } = {}) {
+export function cleanHlsPlaylist(
+  playlistText,
+  playlistUrl,
+  { proxyBaseUrl = "", segProxyBaseUrl = "", referer = "", origin = "" } = {}
+) {
   const lines = String(playlistText || "").split(/\r?\n/);
+  const hasFmp4Map = lines.some((l) => l.trim().startsWith("#EXT-X-MAP:"));
   const out = [];
   let skippingAdSegment = false;
   let inAdDiscontinuity = false;
@@ -64,6 +67,14 @@ export function cleanHlsPlaylist(playlistText, playlistUrl, { proxyBaseUrl = "",
     return `${proxyBaseUrl}?${params.toString()}`;
   };
 
+  const wrapSegment = (absUrl, filename) => {
+    if (!segProxyBaseUrl) return absUrl;
+    const params = new URLSearchParams({ url: absUrl });
+    if (referer) params.set("referer", referer);
+    if (origin) params.set("origin", origin);
+    return `${segProxyBaseUrl}/${filename}?${params.toString()}`;
+  };
+
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     const trimmed = line.trim();
@@ -73,7 +84,6 @@ export function cleanHlsPlaylist(playlistText, playlistUrl, { proxyBaseUrl = "",
       continue;
     }
 
-    // Strip SCTE-35 / ad cue markers
     if (
       trimmed.startsWith("#EXT-X-CUE-OUT") ||
       trimmed.startsWith("#EXT-X-CUE-IN") ||
@@ -86,7 +96,6 @@ export function cleanHlsPlaylist(playlistText, playlistUrl, { proxyBaseUrl = "",
     }
 
     if (trimmed === "#EXT-X-DISCONTINUITY") {
-      // Peek ahead to see if the next media URI is an ad URL
       let nextUri = "";
       for (let j = i + 1; j < Math.min(lines.length, i + 8); j++) {
         const probe = lines[j].trim();
@@ -107,14 +116,10 @@ export function cleanHlsPlaylist(playlistText, playlistUrl, { proxyBaseUrl = "",
       continue;
     }
 
-    if (inAdDiscontinuity) {
-      continue;
-    }
+    if (inAdDiscontinuity) continue;
 
-    // Handle URI="..." attributes inside tags like #EXT-X-MEDIA or #EXT-X-KEY
     if (trimmed.startsWith("#")) {
       if (trimmed.startsWith("#EXTINF:")) {
-        // Peek at the segment URI right below EXTINF
         const nextLine = (lines[i + 1] || "").trim();
         if (nextLine && !nextLine.startsWith("#") && isAdUrl(resolveUrl(playlistUrl, nextLine))) {
           skippingAdSegment = true;
@@ -122,10 +127,16 @@ export function cleanHlsPlaylist(playlistText, playlistUrl, { proxyBaseUrl = "",
         }
       }
       if (trimmed.includes('URI="')) {
+        const isMap = trimmed.startsWith("#EXT-X-MAP:");
         const rewritten = line.replace(/URI="([^"]+)"/g, (_m, uri) => {
           const abs = resolveUrl(playlistUrl, uri);
-          const finalUri = abs.includes(".m3u8") ? wrapVariant(abs) : abs;
-          return `URI="${finalUri}"`;
+          if (abs.toLowerCase().includes(".m3u8")) {
+            return `URI="${wrapVariant(abs)}"`;
+          }
+          if (isMap && segProxyBaseUrl && DISGUISED_EXT_RE.test(abs)) {
+            return `URI="${wrapSegment(abs, "init.mp4")}"`;
+          }
+          return `URI="${abs}"`;
         });
         out.push(rewritten);
       } else {
@@ -142,10 +153,12 @@ export function cleanHlsPlaylist(playlistText, playlistUrl, { proxyBaseUrl = "",
     const absUrl = resolveUrl(playlistUrl, trimmed);
     if (isAdUrl(absUrl)) continue;
 
-    // Route child .m3u8 variant playlists through the ad-stripping proxy;
-    // keep video segments direct for full native Apple TV bandwidth.
     if (absUrl.toLowerCase().includes(".m3u8")) {
       out.push(wrapVariant(absUrl));
+    } else if (segProxyBaseUrl && DISGUISED_EXT_RE.test(absUrl)) {
+      // Rewrite disguised image/js/txt/svg segment URLs so Apple AVPlayer receives
+      // valid video/iso.segment or video/mp2t MIME types without stalling.
+      out.push(wrapSegment(absUrl, hasFmp4Map ? "seg.m4s" : "seg.ts"));
     } else {
       out.push(absUrl);
     }
@@ -187,8 +200,10 @@ export async function handleHlsProxyRequest(req, res) {
     const text = await upstream.text();
     const hostHeader = req.get("host") || "localhost:7080";
     const proxyBaseUrl = `${req.protocol}://${hostHeader}/proxy/hls`;
+    const segProxyBaseUrl = `${req.protocol}://${hostHeader}/proxy/seg`;
     const cleaned = cleanHlsPlaylist(text, upstream.url || targetUrl, {
       proxyBaseUrl,
+      segProxyBaseUrl,
       referer,
       origin,
     });
@@ -198,6 +213,67 @@ export async function handleHlsProxyRequest(req, res) {
     res.send(cleaned);
   } catch (err) {
     res.status(502).send(`HLS proxy error: ${err?.message || err}`);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function handleSegmentProxyRequest(req, res) {
+  const targetUrl = String(req.query.url || "").trim();
+  if (!/^https?:\/\//i.test(targetUrl)) {
+    return res.status(400).send("Invalid url parameter");
+  }
+
+  const filename = String(req.params.filename || "seg.ts").toLowerCase();
+  const contentType = filename.endsWith(".mp4")
+    ? "video/mp4"
+    : filename.endsWith(".m4s")
+      ? "video/iso.segment"
+      : "video/mp2t";
+
+  const referer = String(req.query.referer || "").trim();
+  const origin = String(req.query.origin || "").trim();
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 20_000);
+
+  req.on("close", () => {
+    if (!res.writableEnded) controller.abort();
+  });
+
+  try {
+    const headers = { "User-Agent": USER_AGENT, Accept: "*/*" };
+    if (referer) headers.Referer = referer;
+    if (origin) headers.Origin = origin;
+    if (req.headers.range) headers.Range = req.headers.range;
+
+    const upstream = await fetch(targetUrl, {
+      method: "GET",
+      redirect: "follow",
+      signal: controller.signal,
+      headers,
+    });
+
+    if (!upstream.ok && upstream.status !== 206) {
+      return res.status(upstream.status).end();
+    }
+
+    res.status(upstream.status);
+    res.setHeader("Content-Type", contentType);
+    const len = upstream.headers.get("content-length");
+    if (len) res.setHeader("Content-Length", len);
+    const cr = upstream.headers.get("content-range");
+    if (cr) res.setHeader("Content-Range", cr);
+    res.setHeader("Accept-Ranges", "bytes");
+    res.setHeader("Cache-Control", "public, max-age=3600");
+
+    if (!upstream.body) return res.end();
+    const nodeStream = Readable.fromWeb(upstream.body);
+    nodeStream.on("error", () => {
+      if (!res.writableEnded) res.end();
+    });
+    nodeStream.pipe(res);
+  } catch {
+    if (!res.headersSent) res.status(502).end();
   } finally {
     clearTimeout(timer);
   }
