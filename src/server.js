@@ -832,6 +832,24 @@ app.get("/api/search", async (req, res) => {
         out = [...out].sort((a, b) => Number(b.voteCount || 0) - Number(a.voteCount || 0));
       } else if (sortBy === "newest") {
         out = [...out].sort((a, b) => String(b.releaseDate || "").localeCompare(String(a.releaseDate || "")));
+      } else {
+        // Default search ranking: newest + most popular releases first (with exact-title boost)
+        const qLower = q.toLowerCase();
+        const curYear = new Date().getFullYear();
+        const score = (m) => {
+          const votes = Number(m.voteCount || 0);
+          const rating = Number(m.imdbRating || 0);
+          const nameLower = String(m.name || "").trim().toLowerCase();
+          const exactBonus = nameLower === qLower ? 28 : nameLower.startsWith(qLower) ? 10 : 0;
+          const popScore = Math.log10(votes + 1) * 18;
+          const year = parseInt(String(m.releaseDate || m.releaseInfo || "").slice(0, 4), 10) || 1990;
+          const age = Math.max(0, curYear - Math.min(curYear, year));
+          const recencyScore = m.isUnreleased ? 8 : Math.max(0, 32 - age * 1.4);
+          const qualityBonus = rating > 0 ? rating * 1.5 : 0;
+          const posterPenalty = m.poster ? 0 : -25;
+          return exactBonus + popScore + recencyScore + qualityBonus + posterPenalty;
+        };
+        out = [...out].sort((a, b) => score(b) - score(a));
       }
       return out;
     };
