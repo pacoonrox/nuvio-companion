@@ -34,6 +34,7 @@ const tmdbProvider = new TmdbCatalogProvider({
 const cinebyProvider = new CinebyProvider({
   id: "cineby",
   domainManager,
+  db,
   tmdbProvider,
 });
 
@@ -336,6 +337,34 @@ app.put("/api/providers/:id/domains", async (req, res) => {
   } catch (err) {
     res.status(400).json({ error: err.message });
   }
+});
+
+app.patch("/api/providers/:id/config", async (req, res) => {
+  try {
+    const updated = domainManager.updateProviderConfig(req.params.id, req.body || {});
+    const check = await domainManager.checkProvider(req.params.id, { runDiscovery: false });
+    res.json({ provider: updated, check });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.get("/api/correlate/:type/:id", async (req, res) => {
+  try {
+    const { type } = req.params;
+    const id = decodeURIComponent(req.params.id);
+    const correlation = await cinebyProvider.inspectCorrelation(type, id);
+    if (!correlation) return res.status(400).json({ error: "Unsupported content id format" });
+    res.json(correlation);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get("/api/bindings", (req, res) => {
+  const providerId = String(req.query.providerId || "cineby");
+  const limit = Math.min(200, Number(req.query.limit || 100));
+  res.json({ providerId, bindings: db.listMediaBindings(providerId, { limit }) });
 });
 
 app.post("/api/providers/:id/discover", async (req, res) => {

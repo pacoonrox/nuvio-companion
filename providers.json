@@ -12,18 +12,42 @@
         "https://www.cineby.gd",
         "https://www.cineby.sc"
       ],
+      "subdomainPrefixes": [
+        "www",
+        "app",
+        "watch",
+        "api"
+      ],
       "discoverySeeds": [
         "https://www.cineby.app",
         "https://www.cineby.gd"
       ],
       "scrapeDiscoveryUrls": [],
-      "domainPattern": "https?://(?:www\\.)?cineby\\.[a-z]{2,10}",
+      "domainPattern": "https?://(?:[a-z0-9-]+\\.)?cine(?:me)?by\\.[a-z]{2,10}",
       "healthPath": "/",
-      "movieEndpoint": "/api/sources/movie/{id}",
-      "tvEndpoint": "/api/sources/tv/{id}/{season}/{episode}",
+      "movieEndpoints": [
+        "/api/sources/movie/{tmdbId}",
+        "/api/v1/movie/{tmdbId}/streams",
+        "/api/movie/{tmdbId}",
+        "/movie/{tmdbId}",
+        "/api/sources/movie/{siteId}",
+        "/watch/movie/{siteSlug}"
+      ],
+      "tvEndpoints": [
+        "/api/sources/tv/{tmdbId}/{season}/{episode}",
+        "/api/v1/tv/{tmdbId}/{season}/{episode}/streams",
+        "/api/tv/{tmdbId}/{season}/{episode}",
+        "/tv/{tmdbId}/{season}/{episode}",
+        "/api/sources/tv/{siteId}/{season}/{episode}",
+        "/watch/tv/{siteSlug}/{season}/{episode}"
+      ],
+      "searchEndpoints": [
+        "/api/search?q={query}",
+        "/api/v1/search?query={query}"
+      ],
       "checkIntervalSec": 300,
       "timeoutMs": 6000,
-      "notes": "Domain-rotating Cineby provider with redirect-following discovery and parked-domain rejection. Update live mirror domains via PUT /api/providers/cineby/domains or remoteConfigUrl."
+      "notes": "Domain & subdomain rotating Cineby/Cinemeby provider with 3-tier TMDB/IMDb/Search media correlation and hot-updatable endpoint profiles."
     }
   ]
 }

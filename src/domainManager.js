@@ -122,6 +122,73 @@ export class DomainManager {
     return provider;
   }
 
+  /**
+   * Hot-update provider format/routing config (endpoints, subdomains, discovery
+   * seeds, headers) when the upstream site switches format or subdomain layout.
+   */
+  updateProviderConfig(providerId, patch = {}) {
+    const provider = this.getProviderConfig(providerId);
+    if (!provider) {
+      throw new Error(`Unknown provider: ${providerId}`);
+    }
+    const allowedFields = [
+      "enabled",
+      "domains",
+      "subdomainPrefixes",
+      "discoverySeeds",
+      "scrapeDiscoveryUrls",
+      "domainPattern",
+      "healthPath",
+      "movieEndpoint",
+      "tvEndpoint",
+      "movieEndpoints",
+      "tvEndpoints",
+      "searchEndpoints",
+      "headers",
+      "timeoutMs",
+      "notes",
+    ];
+    for (const key of allowedFields) {
+      if (patch[key] !== undefined) {
+        if (key === "domains" && Array.isArray(patch.domains)) {
+          provider.domains = [...new Set(patch.domains.map((d) => normalizeOrigin(d)).filter(Boolean))];
+        } else {
+          provider[key] = patch[key];
+        }
+      }
+    }
+    this.saveConfig();
+    return provider;
+  }
+
+  /**
+   * Expands configured domains with optional subdomain prefixes so subdomain
+   * rotations (e.g. www. -> app. / watch. / api.) are probed automatically.
+   */
+  expandCandidateDomains(provider) {
+    const baseList = [...new Set((provider.domains || []).map((d) => normalizeOrigin(d)).filter(Boolean))];
+    const prefixes = Array.isArray(provider.subdomainPrefixes) ? provider.subdomainPrefixes : [];
+    if (prefixes.length === 0) return baseList;
+
+    const expanded = new Set(baseList);
+    for (const origin of baseList) {
+      try {
+        const u = new URL(origin);
+        const parts = u.hostname.split(".");
+        if (parts.length < 2) continue;
+        const apex = parts.slice(-2).join(".");
+        for (const rawPrefix of prefixes) {
+          const p = String(rawPrefix || "").trim().replace(/^\.+|\.+$/g, "");
+          const host = p ? `${p}.${apex}` : apex;
+          expanded.add(`${u.protocol}//${host}`);
+        }
+      } catch {
+        // ignore invalid origin
+      }
+    }
+    return [...expanded];
+  }
+
   async syncRemoteConfig() {
     if (!this.remoteConfigUrl) return { synced: false, reason: "no_remote_url" };
     const controller = new AbortController();
@@ -135,8 +202,21 @@ export class DomainManager {
       }
       for (const remoteProv of remote.providers) {
         const local = this.getProviderConfig(remoteProv.id);
-        if (local && Array.isArray(remoteProv.domains) && remoteProv.domains.length > 0) {
-          local.domains = remoteProv.domains;
+        if (local) {
+          for (const key of [
+            "domains",
+            "subdomainPrefixes",
+            "discoverySeeds",
+            "scrapeDiscoveryUrls",
+            "movieEndpoints",
+            "tvEndpoints",
+            "searchEndpoints",
+            "headers",
+          ]) {
+            if (remoteProv[key] !== undefined) {
+              local[key] = remoteProv[key];
+            }
+          }
         }
       }
       this.saveConfig();
@@ -226,7 +306,7 @@ export class DomainManager {
     const results = [];
     let configDirty = false;
 
-    const candidates = [...new Set((provider.domains || []).map((d) => d.replace(/\/+$/, "")))];
+    const candidates = this.expandCandidateDomains(provider);
 
     for (const domain of candidates) {
       const url = `${domain}${healthPath.startsWith("/") ? healthPath : `/${healthPath}`}`;

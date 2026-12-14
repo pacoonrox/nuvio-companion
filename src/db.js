@@ -78,6 +78,29 @@ export class CompanionDB {
         last_checked_at INTEGER NOT NULL,
         PRIMARY KEY (provider_id, domain)
       );
+
+      CREATE TABLE IF NOT EXISTS media_domain_bindings (
+        provider_id TEXT NOT NULL,
+        content_id TEXT NOT NULL,
+        media_type TEXT NOT NULL DEFAULT 'movie',
+        tmdb_id TEXT DEFAULT '',
+        imdb_id TEXT DEFAULT '',
+        title TEXT DEFAULT '',
+        year TEXT DEFAULT '',
+        domain TEXT NOT NULL DEFAULT '',
+        site_id TEXT DEFAULT '',
+        site_slug TEXT DEFAULT '',
+        endpoint_profile TEXT DEFAULT '',
+        fail_count INTEGER NOT NULL DEFAULT 0,
+        last_verified_at INTEGER NOT NULL,
+        PRIMARY KEY (provider_id, content_id)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_media_bindings_tmdb
+        ON media_domain_bindings(provider_id, tmdb_id);
+
+      CREATE INDEX IF NOT EXISTS idx_media_bindings_imdb
+        ON media_domain_bindings(provider_id, imdb_id);
     `);
 
     // Safe additive column migrations for existing databases
@@ -480,6 +503,112 @@ export class CompanionDB {
          ORDER BY healthy DESC, latency_ms ASC`
       )
       .all(providerId);
+  }
+
+  upsertMediaBinding({
+    providerId,
+    contentId,
+    mediaType = "movie",
+    tmdbId = "",
+    imdbId = "",
+    title = "",
+    year = "",
+    domain = "",
+    siteId = "",
+    siteSlug = "",
+    endpointProfile = "",
+  }) {
+    const now = Date.now();
+    this.db
+      .prepare(
+        `INSERT INTO media_domain_bindings (
+          provider_id, content_id, media_type, tmdb_id, imdb_id, title, year,
+          domain, site_id, site_slug, endpoint_profile, fail_count, last_verified_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+        ON CONFLICT(provider_id, content_id) DO UPDATE SET
+          media_type = excluded.media_type,
+          tmdb_id = CASE WHEN excluded.tmdb_id != '' THEN excluded.tmdb_id ELSE media_domain_bindings.tmdb_id END,
+          imdb_id = CASE WHEN excluded.imdb_id != '' THEN excluded.imdb_id ELSE media_domain_bindings.imdb_id END,
+          title = CASE WHEN excluded.title != '' THEN excluded.title ELSE media_domain_bindings.title END,
+          year = CASE WHEN excluded.year != '' THEN excluded.year ELSE media_domain_bindings.year END,
+          domain = CASE WHEN excluded.domain != '' THEN excluded.domain ELSE media_domain_bindings.domain END,
+          site_id = CASE WHEN excluded.site_id != '' THEN excluded.site_id ELSE media_domain_bindings.site_id END,
+          site_slug = CASE WHEN excluded.site_slug != '' THEN excluded.site_slug ELSE media_domain_bindings.site_slug END,
+          endpoint_profile = CASE WHEN excluded.endpoint_profile != '' THEN excluded.endpoint_profile ELSE media_domain_bindings.endpoint_profile END,
+          fail_count = 0,
+          last_verified_at = excluded.last_verified_at`
+      )
+      .run(
+        providerId,
+        contentId,
+        mediaType,
+        String(tmdbId || ""),
+        String(imdbId || ""),
+        String(title || ""),
+        String(year || ""),
+        String(domain || ""),
+        String(siteId || ""),
+        String(siteSlug || ""),
+        String(endpointProfile || ""),
+        now
+      );
+    return this.getMediaBinding(providerId, contentId);
+  }
+
+  getMediaBinding(providerId, contentId) {
+    return (
+      this.db
+        .prepare(
+          `SELECT * FROM media_domain_bindings
+           WHERE provider_id = ? AND content_id = ?`
+        )
+        .get(providerId, contentId) || null
+    );
+  }
+
+  findMediaBindingByExternalId(providerId, { tmdbId = "", imdbId = "" } = {}) {
+    if (tmdbId) {
+      const hit = this.db
+        .prepare(
+          `SELECT * FROM media_domain_bindings
+           WHERE provider_id = ? AND tmdb_id = ?
+           ORDER BY last_verified_at DESC LIMIT 1`
+        )
+        .get(providerId, String(tmdbId));
+      if (hit) return hit;
+    }
+    if (imdbId) {
+      const hit = this.db
+        .prepare(
+          `SELECT * FROM media_domain_bindings
+           WHERE provider_id = ? AND imdb_id = ?
+           ORDER BY last_verified_at DESC LIMIT 1`
+        )
+        .get(providerId, String(imdbId));
+      if (hit) return hit;
+    }
+    return null;
+  }
+
+  markMediaBindingFailed(providerId, contentId) {
+    this.db
+      .prepare(
+        `UPDATE media_domain_bindings
+         SET fail_count = fail_count + 1
+         WHERE provider_id = ? AND content_id = ?`
+      )
+      .run(providerId, contentId);
+  }
+
+  listMediaBindings(providerId, { limit = 100 } = {}) {
+    return this.db
+      .prepare(
+        `SELECT * FROM media_domain_bindings
+         WHERE provider_id = ?
+         ORDER BY last_verified_at DESC
+         LIMIT ?`
+      )
+      .all(providerId, limit);
   }
 
   close() {
