@@ -525,6 +525,16 @@ app.post("/api/providers/:id/discover", async (req, res) => {
   }
 });
 
+app.post("/api/providers/:id/scavenge", async (req, res) => {
+  try {
+    const scavenged = await domainManager.scavengeProactiveDomains(req.params.id);
+    const check = await domainManager.checkProvider(req.params.id, { runDiscovery: false });
+    res.json({ scavenged, check });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
 app.post("/api/providers/reload", async (_req, res) => {
   try {
     let remote = { synced: false };

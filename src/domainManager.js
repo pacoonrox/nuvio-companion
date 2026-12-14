@@ -10,6 +10,8 @@ const DEFAULT_PARKED_PATTERNS = [
   /dan\.com/i,
   /buy this domain/i,
   /parked free, courtesy of/i,
+  /account suspended/i,
+  /cgi-sys\/suspendedpage/i,
 ];
 
 const PARKED_HOST_RE = /^ww\d+\./i;
@@ -292,6 +294,83 @@ export class DomainManager {
     return { providerId, discovered: [...discovered], added };
   }
 
+  /**
+   * Proactively sweeps configured base names across TLD lists (and follows
+   * redirects) to discover newly spun-up or rotated mirrors before existing
+   * ones die, keeping a warm pool of live non-parked hosts ready to hot-swap.
+   */
+  async scavengeProactiveDomains(providerId) {
+    const provider = this.getProviderConfig(providerId);
+    if (!provider) throw new Error(`Unknown provider: ${providerId}`);
+
+    const baseNames = Array.isArray(provider.proactiveBaseNames) ? provider.proactiveBaseNames : [];
+    const tlds = Array.isArray(provider.proactiveTlds) ? provider.proactiveTlds : [];
+    if (baseNames.length === 0 || tlds.length === 0) {
+      return { providerId, scanned: 0, added: [] };
+    }
+
+    const candidates = [];
+    for (const base of baseNames) {
+      for (const tld of tlds) {
+        const cleanTld = String(tld).replace(/^\.+/, "");
+        candidates.push(`https://${base}.${cleanTld}`);
+        candidates.push(`https://www.${base}.${cleanTld}`);
+      }
+    }
+
+    const extraParked = (provider.parkedPatterns || []).map((p) => new RegExp(p, "i"));
+    const timeoutMs = Math.min(4500, provider.timeoutMs || 4500);
+    const discovered = new Set();
+
+    // Probe in bounded concurrent batches of 10 so we stay gentle & fast
+    for (let i = 0; i < candidates.length; i += 10) {
+      const batch = candidates.slice(i, i + 10);
+      await Promise.all(
+        batch.map(async (candidate) => {
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), timeoutMs);
+          try {
+            const res = await fetch(candidate, {
+              method: "GET",
+              redirect: "follow",
+              signal: controller.signal,
+              headers: {
+                "User-Agent":
+                  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+              },
+            });
+            if (res.status < 200 || res.status >= 400) return;
+            const finalUrl = res.url || candidate;
+            if (/suspendedpage/i.test(finalUrl)) return;
+            const snippet = (await res.text()).slice(0, 8192);
+            if (isParkedResponse(finalUrl, snippet, extraParked)) return;
+            const origin = normalizeOrigin(finalUrl);
+            if (origin) discovered.add(origin);
+          } catch {
+            // Unreachable candidate
+          } finally {
+            clearTimeout(timer);
+          }
+        })
+      );
+    }
+
+    const existing = new Set((provider.domains || []).map((d) => normalizeOrigin(d)).filter(Boolean));
+    const added = [];
+    for (const origin of discovered) {
+      if (!existing.has(origin)) {
+        existing.add(origin);
+        added.push(origin);
+      }
+    }
+    if (added.length > 0) {
+      provider.domains = [...(provider.domains || []), ...added];
+      this.saveConfig();
+    }
+
+    return { providerId, scanned: candidates.length, liveFound: discovered.size, added };
+  }
+
   async checkProvider(providerId, { runDiscovery = false } = {}) {
     const provider = this.getProviderConfig(providerId);
     if (!provider) throw new Error(`Unknown provider: ${providerId}`);
@@ -390,6 +469,21 @@ export class DomainManager {
       this.activeDomains.set(providerId, orderedOrigins[0]);
     } else {
       this.healthyDomains.set(providerId, []);
+    }
+
+    // Proactive self-healing: if healthy mirrors drop below 2, sweep for new hosts
+    const minHealthy = provider.minHealthyDomains ?? 2;
+    if (healthySorted.length < minHealthy && !this._scavenging?.has(providerId)) {
+      this._scavenging = this._scavenging || new Set();
+      this._scavenging.add(providerId);
+      this.scavengeProactiveDomains(providerId)
+        .then((res) => {
+          if (res.added.length > 0) {
+            return this.checkProvider(providerId, { runDiscovery: false });
+          }
+        })
+        .catch(() => {})
+        .finally(() => this._scavenging.delete(providerId));
     }
 
     return {

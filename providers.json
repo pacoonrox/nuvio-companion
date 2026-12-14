@@ -8,9 +8,13 @@
       "type": "cineby",
       "enabled": true,
       "domains": [
-        "https://www.cineby.app",
-        "https://www.cineby.gd",
-        "https://www.cineby.sc"
+        "https://cineby.tech",
+        "https://cineby.me",
+        "https://www.cineby.site",
+        "https://cineby.lol",
+        "https://cineby.bz",
+        "https://www.cineby.cx",
+        "https://cineby.tv"
       ],
       "subdomainPrefixes": [
         "www",
@@ -19,9 +23,36 @@
         "api"
       ],
       "discoverySeeds": [
+        "https://cineby.io",
         "https://www.cineby.app",
         "https://www.cineby.gd"
       ],
+      "proactiveBaseNames": [
+        "cineby"
+      ],
+      "proactiveTlds": [
+        "tech",
+        "me",
+        "site",
+        "lol",
+        "bz",
+        "cx",
+        "tv",
+        "app",
+        "gd",
+        "sc",
+        "io",
+        "to",
+        "cc",
+        "gg",
+        "su",
+        "watch",
+        "stream",
+        "mov",
+        "film",
+        "fun"
+      ],
+      "minHealthyDomains": 2,
       "scrapeDiscoveryUrls": [],
       "domainPattern": "https?://(?:[a-z0-9-]+\\.)?cine(?:me)?by\\.[a-z]{2,10}",
       "healthPath": "/",
@@ -47,7 +78,7 @@
       ],
       "checkIntervalSec": 300,
       "timeoutMs": 6000,
-      "notes": "Domain & subdomain rotating Cineby/Cinemeby provider with 3-tier TMDB/IMDb/Search media correlation and hot-updatable endpoint profiles."
+      "notes": "Proactively scavenged & self-healing Cineby mirror pool with redirect discovery, parked/suspended rejection, and latency-ranked failover."
     }
   ]
 }
