@@ -1,12 +1,11 @@
 #!/usr/bin/env bash
-# Fetch the latest unsigned tvOS .ipa from GitHub Actions / Releases (pacoonrox/NuvioTVOS)
-# and stage it on the NAS (192.168.1.237) for signing & sideloading via atvloadly.
+# Fetch the latest unsigned tvOS .ipa from GitHub Actions / Releases
+# and optionally stage it on a remote host for sideloading.
 set -euo pipefail
 
 REPO="${NUVIO_REPO:-pacoonrox/NuvioTVOS}"
-NAS_HOST="${NAS_HOST:-david@192.168.1.237}"
-ATVLOADLY_URL="${ATVLOADLY_URL:-http://192.168.1.237:5533}"
-OUT_DIR="${OUT_DIR:-$HOME/Downloads/nuvio-ipa}"
+REMOTE_HOST="${REMOTE_HOST:-}"
+OUT_DIR="${OUT_DIR:-$HOME/Downloads/tvos-ipa}"
 MODE="${1:-latest-release}" # latest-release | latest-run
 
 mkdir -p "$OUT_DIR"
@@ -19,15 +18,12 @@ if [[ "$MODE" == "latest-run" ]]; then
     echo "Error: No successful build-tvos-ipa.yml run found yet." >&2
     exit 1
   fi
-  echo "==> Downloading artifact from run #${RUN_ID}..."
   gh run download "$RUN_ID" -R "$REPO" -n "NuvioTV-unsigned-ipa" -D "$OUT_DIR"
 else
   TAG="$(gh release list -R "$REPO" --limit 1 --json tagName --jq '.[0].tagName')"
   if [[ -z "$TAG" || "$TAG" == "null" ]]; then
-    echo "No release found; falling back to latest successful workflow run..."
     exec "$0" latest-run
   fi
-  echo "==> Downloading release ${TAG}..."
   gh release download "$TAG" -R "$REPO" -p "*.ipa" -D "$OUT_DIR" --clobber
 fi
 
@@ -39,19 +35,8 @@ fi
 
 echo "==> Downloaded: $IPA_FILE ($(du -h "$IPA_FILE" | cut -f1))"
 
-echo "==> Checking atvloadly on NAS (${ATVLOADLY_URL})..."
-HTTP_CODE="$(curl -s -o /dev/null -w '%{http_code}' "${ATVLOADLY_URL}/healthcheck" || true)"
-echo "    atvloadly /healthcheck -> HTTP ${HTTP_CODE}"
-
-echo "==> Staging IPA on NAS (${NAS_HOST}:~/nuvio-ipas/)..."
-ssh "$NAS_HOST" "mkdir -p ~/nuvio-ipas"
-scp "$IPA_FILE" "${NAS_HOST}:~/nuvio-ipas/$(basename "$IPA_FILE")"
-
-echo ""
-echo "Ready to sign & install onto your Apple TV(s):"
-echo "  1. Local IPA:  $IPA_FILE"
-echo "  2. NAS copy:   ${NAS_HOST}:~/nuvio-ipas/$(basename "$IPA_FILE")"
-echo "  3. Open atvloadly UI: ${ATVLOADLY_URL}"
-echo "     Upload $(basename "$IPA_FILE") to sign and push to your paired Apple TVs."
-echo "  4. In NuvioTVOS on Apple TV -> Settings -> Addons -> Add Addon:"
-echo "     http://192.168.1.237:7080/manifest.json"
+if [[ -n "$REMOTE_HOST" ]]; then
+  ssh "$REMOTE_HOST" "mkdir -p ~/ipas"
+  scp "$IPA_FILE" "${REMOTE_HOST}:~/ipas/$(basename "$IPA_FILE")"
+  echo "==> Staged to ${REMOTE_HOST}:~/ipas/$(basename "$IPA_FILE")"
+fi

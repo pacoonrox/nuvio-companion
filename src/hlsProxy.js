@@ -185,7 +185,7 @@ export async function handleHlsProxyRequest(req, res) {
     }
 
     const text = await upstream.text();
-    const hostHeader = req.get("host") || "192.168.1.237:7080";
+    const hostHeader = req.get("host") || "localhost:7080";
     const proxyBaseUrl = `${req.protocol}://${hostHeader}/proxy/hls`;
     const cleaned = cleanHlsPlaylist(text, upstream.url || targetUrl, {
       proxyBaseUrl,

@@ -1,7 +1,7 @@
 {
   "name": "nuvio-companion",
   "version": "0.1.0",
-  "description": "Standalone Seerr-style catalog, cross-device watch progress sync, and domain-resilient Nuvio/Stremio companion backend",
+  "description": "Standalone catalog, watch progress sync, and stream companion backend",
   "type": "module",
   "main": "src/server.js",
   "scripts": {

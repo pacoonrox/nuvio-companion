@@ -10,7 +10,7 @@ services:
       - DATA_DIR=/data
       - PROVIDERS_CONFIG_PATH=/data/providers.json
       - HEALTH_CHECK_INTERVAL_SEC=300
-      # Optional: set TMDB_API_KEY or TMDB_READ_TOKEN for standalone Seerr-style TMDB catalogs
+      # Optional: set TMDB_API_KEY or TMDB_READ_TOKEN for catalog metadata
       - TMDB_API_KEY=${TMDB_API_KEY:-}
       - TMDB_READ_TOKEN=${TMDB_READ_TOKEN:-}
       # Optional: URL to a remote providers.json for automatic domain-list updates

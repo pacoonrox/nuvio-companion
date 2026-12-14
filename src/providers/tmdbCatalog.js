@@ -1,15 +1,14 @@
 /**
- * Standalone Seerr-style TMDB Catalog & Upcoming Calendar Provider.
- * Zero dependency on any *arr/Seerr instance or local media library.
+ * TMDB Catalog & Upcoming Release Calendar Provider.
  * Set TMDB_API_KEY or TMDB_READ_TOKEN to enable discovery shelves,
- * studio/network/genre filters, search, and tracked-show release calendars.
+ * studio/network/genre filters, search, and upcoming release calendars.
  */
 
 const TMDB_BASE = "https://api.themoviedb.org/3";
 const TMDB_IMG = "https://image.tmdb.org/t/p";
 const CACHE_TTL_MS = 10 * 60 * 1000;
 
-export const SEERR_STUDIOS = {
+export const CATALOG_STUDIOS = {
   Disney: 2,
   "20th Century Studios": 127928,
   "Sony Pictures": 34,
@@ -23,7 +22,7 @@ export const SEERR_STUDIOS = {
   A24: 41077,
 };
 
-export const SEERR_NETWORKS = {
+export const CATALOG_NETWORKS = {
   "Apple TV+": 2552,
   Netflix: 213,
   HBO: 49,
@@ -132,15 +131,15 @@ export class TmdbCatalogProvider {
     let data;
     if (search) {
       data = await this.#fetch(`/search/${mediaType}`, { query: search, page });
-    } else if (studioId || (category === "studio" && genre && SEERR_STUDIOS[genre])) {
-      const id = studioId || SEERR_STUDIOS[genre];
+    } else if (studioId || (category === "studio" && genre && CATALOG_STUDIOS[genre])) {
+      const id = studioId || CATALOG_STUDIOS[genre];
       data = await this.#fetch("/discover/movie", {
         with_companies: id,
         sort_by: "popularity.desc",
         page,
       });
-    } else if (networkId || (category === "network" && genre && SEERR_NETWORKS[genre])) {
-      const id = networkId || SEERR_NETWORKS[genre];
+    } else if (networkId || (category === "network" && genre && CATALOG_NETWORKS[genre])) {
+      const id = networkId || CATALOG_NETWORKS[genre];
       data = await this.#fetch("/discover/tv", {
         with_networks: id,
         sort_by: "popularity.desc",

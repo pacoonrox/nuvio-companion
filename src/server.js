@@ -6,8 +6,8 @@ import { CompanionDB } from "./db.js";
 import { DomainManager } from "./domainManager.js";
 import {
   TmdbCatalogProvider,
-  SEERR_STUDIOS,
-  SEERR_NETWORKS,
+  CATALOG_STUDIOS,
+  CATALOG_NETWORKS,
   MOVIE_GENRES,
   TV_GENRES,
 } from "./providers/tmdbCatalog.js";
@@ -151,7 +151,7 @@ app.get("/manifest.json", (_req, res) => {
         id: "tmdb_studios",
         name: "Studios",
         extra: [
-          { name: "genre", isRequired: false, options: Object.keys(SEERR_STUDIOS) },
+          { name: "genre", isRequired: false, options: Object.keys(CATALOG_STUDIOS) },
           { name: "skip", isRequired: false },
         ],
       },
@@ -160,7 +160,7 @@ app.get("/manifest.json", (_req, res) => {
         id: "tmdb_networks",
         name: "Networks",
         extra: [
-          { name: "genre", isRequired: false, options: Object.keys(SEERR_NETWORKS) },
+          { name: "genre", isRequired: false, options: Object.keys(CATALOG_NETWORKS) },
           { name: "skip", isRequired: false },
         ],
       }
@@ -222,11 +222,11 @@ async function handleCatalog(req, res) {
     }
 
     const NETWORK_CATALOG_MAP = {
-      network_apple_tv: SEERR_NETWORKS["Apple TV+"],
-      network_netflix: SEERR_NETWORKS.Netflix,
-      network_hbo: SEERR_NETWORKS.HBO,
-      network_paramount: SEERR_NETWORKS["Paramount+"],
-      network_disney: SEERR_NETWORKS["Disney+"],
+      network_apple_tv: CATALOG_NETWORKS["Apple TV+"],
+      network_netflix: CATALOG_NETWORKS.Netflix,
+      network_hbo: CATALOG_NETWORKS.HBO,
+      network_paramount: CATALOG_NETWORKS["Paramount+"],
+      network_disney: CATALOG_NETWORKS["Disney+"],
     };
 
     if (NETWORK_CATALOG_MAP[id]) {
@@ -317,7 +317,7 @@ app.get("/stream/:type/:id.json", async (req, res) => {
   try {
     const { type } = req.params;
     const id = decodeURIComponent(req.params.id);
-    const hostHeader = req.get("host") || `192.168.1.237:${PORT}`;
+    const hostHeader = req.get("host") || `localhost:${PORT}`;
     const proxyBaseUrl = `${req.protocol}://${hostHeader}/proxy/hls`;
     const streams = await cinebyProvider.getStreams(type, id, { proxyBaseUrl });
     res.json({ streams });
