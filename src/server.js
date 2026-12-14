@@ -472,6 +472,99 @@ app.get("/api/calendar/upcoming", async (req, res) => {
 // User Profiles / Accounts API (Separate Watch History & My List)
 // ---------------------------------------------------------------------------
 
+// Curated streaming-service profile avatars (Netflix, Prime Video, HBO, Apple TV+ — zero Disney!)
+const AVATAR_SHOW_GROUPS = [
+  {
+    category: "Netflix",
+    shows: [
+      { id: 66732, name: "Stranger Things" },
+      { id: 93405, name: "Squid Game" },
+      { id: 119051, name: "Wednesday" },
+      { id: 1396, name: "Breaking Bad" },
+      { id: 71912, name: "The Witcher" },
+      { id: 111110, name: "One Piece" },
+      { id: 94605, name: "Arcane" },
+      { id: 71446, name: "Money Heist" },
+      { id: 60574, name: "Peaky Blinders" },
+      { id: 91239, name: "Bridgerton" },
+      { id: 42009, name: "Black Mirror" },
+      { id: 70523, name: "Dark" },
+      { id: 69740, name: "Ozark" },
+      { id: 77169, name: "Cobra Kai" },
+      { id: 105248, name: "Cyberpunk: Edgerunners" },
+      { id: 63351, name: "Narcos" },
+    ],
+  },
+  {
+    category: "Prime Video",
+    shows: [
+      { id: 76479, name: "The Boys" },
+      { id: 106379, name: "Fallout" },
+      { id: 95557, name: "Invincible" },
+      { id: 108978, name: "Reacher" },
+      { id: 84773, name: "The Rings of Power" },
+      { id: 63639, name: "The Expanse" },
+      { id: 205715, name: "Gen V" },
+      { id: 67070, name: "Fleabag" },
+      { id: 70796, name: "Mrs. Maisel" },
+      { id: 73375, name: "Jack Ryan" },
+      { id: 135934, name: "Vox Machina" },
+      { id: 71915, name: "Good Omens" },
+    ],
+  },
+  {
+    category: "HBO & Apple TV+",
+    shows: [
+      { id: 100088, name: "The Last of Us" },
+      { id: 1399, name: "Game of Thrones" },
+      { id: 94997, name: "House of the Dragon" },
+      { id: 1398, name: "The Sopranos" },
+      { id: 76331, name: "Succession" },
+      { id: 111803, name: "The White Lotus" },
+      { id: 46648, name: "True Detective" },
+      { id: 95396, name: "Severance" },
+      { id: 97546, name: "Ted Lasso" },
+      { id: 125988, name: "Silo" },
+      { id: 95480, name: "Slow Horses" },
+      { id: 93740, name: "Foundation" },
+    ],
+  },
+];
+
+let avatarCatalogCache = { expiresAt: 0, groups: [] };
+
+app.get("/api/profiles/avatars", async (_req, res) => {
+  try {
+    if (avatarCatalogCache.groups.length > 0 && Date.now() < avatarCatalogCache.expiresAt) {
+      return res.json({ groups: avatarCatalogCache.groups });
+    }
+    const groups = [];
+    for (const grp of AVATAR_SHOW_GROUPS) {
+      const resolved = await Promise.all(
+        grp.shows.map(async (s) => {
+          try {
+            const meta = await tmdbProvider.getMeta(`tmdb:tv:${s.id}`, "series");
+            // Prefer poster or top cast portrait for crisp circular profile avatars
+            const img = meta?.poster || meta?.cast?.[0]?.profile || meta?.background;
+            if (!img) return null;
+            return { id: `${grp.category.toLowerCase()}-${s.id}`, name: s.name, url: img };
+          } catch {
+            return null;
+          }
+        })
+      );
+      const items = resolved.filter(Boolean);
+      if (items.length > 0) {
+        groups.push({ category: grp.category, items });
+      }
+    }
+    avatarCatalogCache = { groups, expiresAt: Date.now() + 6 * 60 * 60 * 1000 };
+    res.json({ groups });
+  } catch (err) {
+    res.status(500).json({ groups: [], error: err.message });
+  }
+});
+
 app.get("/api/profiles", (_req, res) => {
   res.json({ profiles: db.listProfiles() });
 });
@@ -481,6 +574,7 @@ app.post("/api/profiles", (req, res) => {
     const profile = db.createProfile({
       name: req.body?.name,
       avatarColor: req.body?.avatarColor || "blue",
+      avatarUrl: req.body?.avatarUrl || "",
     });
     res.json({ profile, profiles: db.listProfiles() });
   } catch (err) {
@@ -492,6 +586,7 @@ app.patch("/api/profiles/:id", (req, res) => {
   const updated = db.updateProfile(decodeURIComponent(req.params.id), {
     name: req.body?.name,
     avatarColor: req.body?.avatarColor,
+    avatarUrl: req.body?.avatarUrl,
   });
   if (!updated) return res.status(404).json({ error: "Profile not found" });
   res.json({ profile: updated, profiles: db.listProfiles() });

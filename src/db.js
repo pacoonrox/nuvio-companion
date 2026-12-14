@@ -138,6 +138,7 @@ export class CompanionDB {
     for (const alter of [
       "ALTER TABLE watch_progress ADD COLUMN episode_title TEXT DEFAULT ''",
       "ALTER TABLE watch_history ADD COLUMN episode_title TEXT DEFAULT ''",
+      "ALTER TABLE profiles ADD COLUMN avatar_url TEXT DEFAULT ''",
     ]) {
       try {
         this.db.exec(alter);
@@ -703,7 +704,7 @@ export class CompanionDB {
       .all();
   }
 
-  createProfile({ name, avatarColor = "blue" }) {
+  createProfile({ name, avatarColor = "blue", avatarUrl = "" }) {
     const cleanName = String(name || "").trim().slice(0, 32);
     if (!cleanName) throw new Error("Profile name is required");
     const slug = cleanName
@@ -714,19 +715,20 @@ export class CompanionDB {
     const id = `${slug || "profile"}-${Date.now().toString(36).slice(-4)}`;
     const now = Date.now();
     this.db
-      .prepare(`INSERT INTO profiles (id, name, avatar_color, created_at) VALUES (?, ?, ?, ?)`)
-      .run(id, cleanName, String(avatarColor || "blue"), now);
+      .prepare(`INSERT INTO profiles (id, name, avatar_color, avatar_url, created_at) VALUES (?, ?, ?, ?, ?)`)
+      .run(id, cleanName, String(avatarColor || "blue"), String(avatarUrl || ""), now);
     return this.db.prepare(`SELECT * FROM profiles WHERE id = ?`).get(id);
   }
 
-  updateProfile(id, { name, avatarColor } = {}) {
+  updateProfile(id, { name, avatarColor, avatarUrl } = {}) {
     const existing = this.db.prepare(`SELECT * FROM profiles WHERE id = ?`).get(id);
     if (!existing) return null;
     const nextName = name !== undefined ? String(name).trim().slice(0, 32) || existing.name : existing.name;
     const nextColor = avatarColor !== undefined ? String(avatarColor) || existing.avatar_color : existing.avatar_color;
+    const nextUrl = avatarUrl !== undefined ? String(avatarUrl) : (existing.avatar_url || "");
     this.db
-      .prepare(`UPDATE profiles SET name = ?, avatar_color = ? WHERE id = ?`)
-      .run(nextName, nextColor, id);
+      .prepare(`UPDATE profiles SET name = ?, avatar_color = ?, avatar_url = ? WHERE id = ?`)
+      .run(nextName, nextColor, nextUrl, id);
     return this.db.prepare(`SELECT * FROM profiles WHERE id = ?`).get(id);
   }
 
