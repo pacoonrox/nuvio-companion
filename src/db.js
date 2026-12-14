@@ -117,7 +117,22 @@ export class CompanionDB {
 
       CREATE INDEX IF NOT EXISTS idx_favorites_added
         ON favorites(profile_id, added_at DESC);
+
+      CREATE TABLE IF NOT EXISTS profiles (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        avatar_color TEXT NOT NULL DEFAULT 'blue',
+        created_at INTEGER NOT NULL
+      );
     `);
+
+    // Ensure at least one default profile exists (preserves all existing "default" history/favorites)
+    const profileCount = this.db.prepare(`SELECT COUNT(*) AS cnt FROM profiles`).get()?.cnt || 0;
+    if (profileCount === 0) {
+      this.db
+        .prepare(`INSERT INTO profiles (id, name, avatar_color, created_at) VALUES (?, ?, ?, ?)`)
+        .run("default", "Primary", "blue", Date.now());
+    }
 
     // Safe additive column migrations for existing databases
     for (const alter of [
@@ -680,6 +695,50 @@ export class CompanionDB {
          LIMIT ?`
       )
       .all(profileId, limit);
+  }
+
+  listProfiles() {
+    return this.db
+      .prepare(`SELECT * FROM profiles ORDER BY CASE WHEN id = 'default' THEN 0 ELSE 1 END, created_at ASC`)
+      .all();
+  }
+
+  createProfile({ name, avatarColor = "blue" }) {
+    const cleanName = String(name || "").trim().slice(0, 32);
+    if (!cleanName) throw new Error("Profile name is required");
+    const slug = cleanName
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 20);
+    const id = `${slug || "profile"}-${Date.now().toString(36).slice(-4)}`;
+    const now = Date.now();
+    this.db
+      .prepare(`INSERT INTO profiles (id, name, avatar_color, created_at) VALUES (?, ?, ?, ?)`)
+      .run(id, cleanName, String(avatarColor || "blue"), now);
+    return this.db.prepare(`SELECT * FROM profiles WHERE id = ?`).get(id);
+  }
+
+  updateProfile(id, { name, avatarColor } = {}) {
+    const existing = this.db.prepare(`SELECT * FROM profiles WHERE id = ?`).get(id);
+    if (!existing) return null;
+    const nextName = name !== undefined ? String(name).trim().slice(0, 32) || existing.name : existing.name;
+    const nextColor = avatarColor !== undefined ? String(avatarColor) || existing.avatar_color : existing.avatar_color;
+    this.db
+      .prepare(`UPDATE profiles SET name = ?, avatar_color = ? WHERE id = ?`)
+      .run(nextName, nextColor, id);
+    return this.db.prepare(`SELECT * FROM profiles WHERE id = ?`).get(id);
+  }
+
+  deleteProfile(id) {
+    const all = this.listProfiles();
+    if (all.length <= 1) throw new Error("Cannot delete the last remaining profile");
+    this.db.prepare(`DELETE FROM watch_progress WHERE profile_id = ?`).run(id);
+    this.db.prepare(`DELETE FROM watch_history WHERE profile_id = ?`).run(id);
+    this.db.prepare(`DELETE FROM active_playback_sessions WHERE profile_id = ?`).run(id);
+    this.db.prepare(`DELETE FROM favorites WHERE profile_id = ?`).run(id);
+    this.db.prepare(`DELETE FROM profiles WHERE id = ?`).run(id);
+    return true;
   }
 
   close() {

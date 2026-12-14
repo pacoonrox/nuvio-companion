@@ -469,6 +469,44 @@ app.get("/api/calendar/upcoming", async (req, res) => {
 });
 
 // ---------------------------------------------------------------------------
+// User Profiles / Accounts API (Separate Watch History & My List)
+// ---------------------------------------------------------------------------
+
+app.get("/api/profiles", (_req, res) => {
+  res.json({ profiles: db.listProfiles() });
+});
+
+app.post("/api/profiles", (req, res) => {
+  try {
+    const profile = db.createProfile({
+      name: req.body?.name,
+      avatarColor: req.body?.avatarColor || "blue",
+    });
+    res.json({ profile, profiles: db.listProfiles() });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.patch("/api/profiles/:id", (req, res) => {
+  const updated = db.updateProfile(decodeURIComponent(req.params.id), {
+    name: req.body?.name,
+    avatarColor: req.body?.avatarColor,
+  });
+  if (!updated) return res.status(404).json({ error: "Profile not found" });
+  res.json({ profile: updated, profiles: db.listProfiles() });
+});
+
+app.delete("/api/profiles/:id", (req, res) => {
+  try {
+    db.deleteProfile(decodeURIComponent(req.params.id));
+    res.json({ deleted: true, profiles: db.listProfiles() });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+// ---------------------------------------------------------------------------
 // Direct Cineby Native App Endpoints (Home, Discover, Search, Details, Play)
 // ---------------------------------------------------------------------------
 
