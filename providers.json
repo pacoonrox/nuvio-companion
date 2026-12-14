@@ -3,18 +3,27 @@
   "remoteConfigRefreshSec": 1800,
   "providers": [
     {
-      "id": "custom_example",
-      "name": "Custom Domain-Rotating Provider (Template)",
-      "type": "custom_http",
-      "enabled": false,
+      "id": "cineby",
+      "name": "Cineby",
+      "type": "cineby",
+      "enabled": true,
       "domains": [
-        "https://mirror1.example.invalid",
-        "https://mirror2.example.invalid"
+        "https://www.cineby.app",
+        "https://www.cineby.gd",
+        "https://www.cineby.sc"
       ],
+      "discoverySeeds": [
+        "https://www.cineby.app",
+        "https://www.cineby.gd"
+      ],
+      "scrapeDiscoveryUrls": [],
+      "domainPattern": "https?://(?:www\\.)?cineby\\.[a-z]{2,10}",
       "healthPath": "/",
+      "movieEndpoint": "/api/sources/movie/{id}",
+      "tvEndpoint": "/api/sources/tv/{id}/{season}/{episode}",
       "checkIntervalSec": 300,
-      "timeoutMs": 5000,
-      "notes": "Disabled template showing how to configure rotating domains with automatic failover."
+      "timeoutMs": 6000,
+      "notes": "Domain-rotating Cineby provider with redirect-following discovery and parked-domain rejection. Update live mirror domains via PUT /api/providers/cineby/domains or remoteConfigUrl."
     }
   ]
 }

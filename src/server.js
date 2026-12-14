@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import { CompanionDB } from "./db.js";
 import { DomainManager } from "./domainManager.js";
 import { TmdbCatalogProvider } from "./providers/tmdbCatalog.js";
+import { CinebyProvider } from "./providers/cinebyProvider.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(__dirname, "..");
@@ -28,6 +29,12 @@ domainManager.startBackgroundChecks(HEALTH_CHECK_INTERVAL_SEC);
 const tmdbProvider = new TmdbCatalogProvider({
   apiKey: process.env.TMDB_API_KEY || "",
   readToken: process.env.TMDB_READ_TOKEN || "",
+});
+
+const cinebyProvider = new CinebyProvider({
+  id: "cineby",
+  domainManager,
+  tmdbProvider,
 });
 
 const app = express();
@@ -87,7 +94,7 @@ app.get("/manifest.json", (_req, res) => {
       "Standalone Seerr-style catalog, cross-Apple-TV watch progress sync, and domain-resilient provider framework.",
     resources: ["catalog", "meta", "stream"],
     types: ["movie", "series"],
-    idPrefixes: ["tmdb:"],
+    idPrefixes: ["tmdb:", "tt"],
     catalogs,
     behaviorHints: {
       configurable: false,
@@ -181,8 +188,10 @@ app.get("/meta/:type/:id.json", async (req, res) => {
 
 app.get("/stream/:type/:id.json", async (req, res) => {
   try {
-    // No built-in stream providers configured; add custom providers via src/providers/
-    res.json({ streams: [] });
+    const { type } = req.params;
+    const id = decodeURIComponent(req.params.id);
+    const streams = await cinebyProvider.getStreams(type, id);
+    res.json({ streams });
   } catch (err) {
     console.error("[stream] error:", err);
     res.status(500).json({ streams: [], error: err.message });
@@ -324,6 +333,16 @@ app.put("/api/providers/:id/domains", async (req, res) => {
     const updated = domainManager.updateProviderDomains(req.params.id, domains);
     const check = await domainManager.checkProvider(req.params.id);
     res.json({ provider: updated, check });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.post("/api/providers/:id/discover", async (req, res) => {
+  try {
+    const discovered = await domainManager.discoverDomains(req.params.id);
+    const check = await domainManager.checkProvider(req.params.id, { runDiscovery: false });
+    res.json({ discovered, check });
   } catch (err) {
     res.status(400).json({ error: err.message });
   }

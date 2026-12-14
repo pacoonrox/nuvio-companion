@@ -1,10 +1,45 @@
 import fs from "node:fs";
 import path from "node:path";
 
+const DEFAULT_PARKED_PATTERNS = [
+  /this domain is for sale/i,
+  /domain_sale/i,
+  /sedoparking/i,
+  /hugedomains/i,
+  /afternic/i,
+  /dan\.com/i,
+  /buy this domain/i,
+  /parked free, courtesy of/i,
+];
+
+const PARKED_HOST_RE = /^ww\d+\./i;
+
+function normalizeOrigin(raw) {
+  try {
+    const u = new URL(String(raw).trim());
+    if (u.protocol !== "http:" && u.protocol !== "https:") return null;
+    return `${u.protocol}//${u.host}`;
+  } catch {
+    return null;
+  }
+}
+
+function isParkedResponse(finalUrl, bodySnippet, extraPatterns = []) {
+  try {
+    const host = new URL(finalUrl).hostname;
+    if (PARKED_HOST_RE.test(host)) return true;
+  } catch {
+    // ignore
+  }
+  const allPatterns = [...DEFAULT_PARKED_PATTERNS, ...extraPatterns];
+  return allPatterns.some((re) => re.test(bodySnippet));
+}
+
 /**
  * DomainManager tracks candidate domains/mirrors per provider, probes their health,
- * promotes the fastest healthy mirror automatically when domains rotate or go down,
- * and supports optional remote JSON config syncing without rebuilding the Apple TV app.
+ * follows redirects to auto-discover rotated domains while rejecting parked/for-sale
+ * pages, promotes the fastest healthy mirror automatically, and supports optional
+ * remote JSON config syncing without rebuilding the Apple TV app.
  */
 export class DomainManager {
   constructor({ configPath, defaultConfigPath = "", db, remoteConfigUrl = "" }) {
@@ -14,6 +49,7 @@ export class DomainManager {
     this.remoteConfigUrl = remoteConfigUrl;
     this.config = { providers: [] };
     this.activeDomains = new Map();
+    this.healthyDomains = new Map();
     this.timer = null;
     this.#ensureConfigExists();
     this.loadConfig();
@@ -60,14 +96,23 @@ export class DomainManager {
     return cfg?.domains?.[0] || null;
   }
 
+  getHealthyDomains(providerId) {
+    const healthy = this.healthyDomains.get(providerId);
+    if (healthy && healthy.length > 0) return [...healthy];
+    const cfg = this.getProviderConfig(providerId);
+    return (cfg?.domains || []).map((d) => d.replace(/\/+$/, ""));
+  }
+
   updateProviderDomains(providerId, domains) {
     const provider = this.getProviderConfig(providerId);
     if (!provider) {
       throw new Error(`Unknown provider: ${providerId}`);
     }
-    const cleaned = domains
-      .map((d) => String(d).trim().replace(/\/+$/, ""))
-      .filter((d) => /^https?:\/\//i.test(d));
+    const cleaned = [...new Set(
+      domains
+        .map((d) => normalizeOrigin(d))
+        .filter(Boolean)
+    )];
     if (cleaned.length === 0) {
       throw new Error("At least one valid http(s) domain is required");
     }
@@ -101,16 +146,89 @@ export class DomainManager {
     }
   }
 
-  async checkProvider(providerId) {
+  /**
+   * Scrapes optional discovery pages (status pages, redirectors, mirror lists)
+   * configured on a provider to dynamically discover rotated domains.
+   */
+  async discoverDomains(providerId) {
     const provider = this.getProviderConfig(providerId);
     if (!provider) throw new Error(`Unknown provider: ${providerId}`);
 
+    const discovered = new Set();
+    const timeoutMs = provider.timeoutMs || 6000;
+    const domainPattern = provider.domainPattern ? new RegExp(provider.domainPattern, "gi") : null;
+    const seeds = [
+      ...(provider.discoverySeeds || []),
+      ...(provider.scrapeDiscoveryUrls || []),
+    ];
+
+    for (const seed of seeds) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      try {
+        const res = await fetch(seed, {
+          method: "GET",
+          redirect: "follow",
+          signal: controller.signal,
+          headers: {
+            "User-Agent":
+              "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+          },
+        });
+        const text = (await res.text()).slice(0, 64_000);
+        const finalOrigin = normalizeOrigin(res.url);
+        const seedOrigin = normalizeOrigin(seed);
+
+        if (finalOrigin && finalOrigin !== seedOrigin && res.ok && !isParkedResponse(res.url, text)) {
+          discovered.add(finalOrigin);
+        }
+        if (domainPattern) {
+          const matches = text.match(domainPattern) || [];
+          for (const m of matches) {
+            const origin = normalizeOrigin(m.startsWith("http") ? m : `https://${m}`);
+            if (origin) discovered.add(origin);
+          }
+        }
+      } catch {
+        // Best-effort discovery; unreachable seeds are skipped.
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    const existing = new Set((provider.domains || []).map((d) => normalizeOrigin(d)).filter(Boolean));
+    const added = [];
+    for (const origin of discovered) {
+      if (!existing.has(origin)) {
+        existing.add(origin);
+        added.push(origin);
+      }
+    }
+    if (added.length > 0) {
+      provider.domains = [...added, ...(provider.domains || [])];
+      this.saveConfig();
+    }
+
+    return { providerId, discovered: [...discovered], added };
+  }
+
+  async checkProvider(providerId, { runDiscovery = false } = {}) {
+    const provider = this.getProviderConfig(providerId);
+    if (!provider) throw new Error(`Unknown provider: ${providerId}`);
+
+    if (runDiscovery && ((provider.discoverySeeds?.length || 0) > 0 || (provider.scrapeDiscoveryUrls?.length || 0) > 0)) {
+      await this.discoverDomains(providerId).catch(() => {});
+    }
+
     const healthPath = provider.healthPath || "/";
     const timeoutMs = provider.timeoutMs || 6000;
+    const extraParked = (provider.parkedPatterns || []).map((p) => new RegExp(p, "i"));
     const results = [];
+    let configDirty = false;
 
-    for (const rawDomain of provider.domains || []) {
-      const domain = rawDomain.replace(/\/+$/, "");
+    const candidates = [...new Set((provider.domains || []).map((d) => d.replace(/\/+$/, "")))];
+
+    for (const domain of candidates) {
       const url = `${domain}${healthPath.startsWith("/") ? healthPath : `/${healthPath}`}`;
       const start = Date.now();
       const controller = new AbortController();
@@ -121,19 +239,46 @@ export class DomainManager {
           method: "GET",
           redirect: "follow",
           signal: controller.signal,
-          headers: { "User-Agent": "NuvioCompanion/0.1" },
+          headers: {
+            "User-Agent":
+              "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+          },
         });
         const latencyMs = Date.now() - start;
-        const healthy = res.status >= 200 && res.status < 400;
+        const snippet = (await res.text()).slice(0, 16_384);
+        const parked = isParkedResponse(res.url || url, snippet, extraParked);
+        const healthy = res.status >= 200 && res.status < 400 && !parked;
+        const finalOrigin = normalizeOrigin(res.url || url);
+        const effectiveDomain = healthy && finalOrigin ? finalOrigin : domain;
+
+        if (healthy && finalOrigin && finalOrigin !== domain && !provider.domains.includes(finalOrigin)) {
+          provider.domains.unshift(finalOrigin);
+          configDirty = true;
+        }
+
+        const error = parked
+          ? "Parked or for-sale domain"
+          : healthy
+            ? ""
+            : `HTTP ${res.status}`;
+
         this.db.recordDomainHealth({
           providerId,
-          domain,
+          domain: effectiveDomain,
           healthy,
           statusCode: res.status,
           latencyMs,
-          error: healthy ? "" : `HTTP ${res.status}`,
+          error,
         });
-        results.push({ domain, healthy, statusCode: res.status, latencyMs });
+        results.push({
+          domain,
+          resolvedDomain: effectiveDomain,
+          healthy,
+          parked,
+          statusCode: res.status,
+          latencyMs,
+          ...(error ? { error } : {}),
+        });
       } catch (err) {
         const latencyMs = Date.now() - start;
         const message = err?.name === "AbortError" ? `Timeout (${timeoutMs}ms)` : String(err?.message || err);
@@ -151,26 +296,35 @@ export class DomainManager {
       }
     }
 
-    const best = results
-      .filter((r) => r.healthy)
-      .sort((a, b) => a.latencyMs - b.latencyMs)[0];
+    if (configDirty) {
+      this.saveConfig();
+    }
 
-    if (best) {
-      this.activeDomains.set(providerId, best.domain);
+    const healthySorted = results
+      .filter((r) => r.healthy)
+      .sort((a, b) => a.latencyMs - b.latencyMs);
+
+    if (healthySorted.length > 0) {
+      const orderedOrigins = [...new Set(healthySorted.map((r) => r.resolvedDomain || r.domain))];
+      this.healthyDomains.set(providerId, orderedOrigins);
+      this.activeDomains.set(providerId, orderedOrigins[0]);
+    } else {
+      this.healthyDomains.set(providerId, []);
     }
 
     return {
       providerId,
       activeDomain: this.getActiveDomain(providerId),
+      healthyCount: healthySorted.length,
       results,
     };
   }
 
-  async checkAll({ onlyEnabled = true } = {}) {
+  async checkAll({ onlyEnabled = true, runDiscovery = true } = {}) {
     const targets = (this.config.providers || []).filter((p) => !onlyEnabled || p.enabled);
     const checks = [];
     for (const provider of targets) {
-      checks.push(await this.checkProvider(provider.id));
+      checks.push(await this.checkProvider(provider.id, { runDiscovery }));
     }
     return checks;
   }
@@ -182,7 +336,9 @@ export class DomainManager {
       type: provider.type,
       enabled: Boolean(provider.enabled),
       activeDomain: this.getActiveDomain(provider.id),
+      healthyDomains: this.healthyDomains.get(provider.id) || [],
       domains: provider.domains || [],
+      discoverySeeds: provider.discoverySeeds || [],
       notes: provider.notes || "",
       health: this.db.getDomainHealth(provider.id),
     }));
@@ -192,7 +348,7 @@ export class DomainManager {
     if (this.timer) clearInterval(this.timer);
     // Run an initial non-blocking health probe shortly after startup
     setTimeout(() => {
-      this.checkAll({ onlyEnabled: true }).catch((err) => {
+      this.checkAll({ onlyEnabled: true, runDiscovery: true }).catch((err) => {
         console.error("[DomainManager] initial health check failed:", err.message);
       });
     }, 1500);
@@ -202,7 +358,7 @@ export class DomainManager {
         if (this.remoteConfigUrl) {
           await this.syncRemoteConfig().catch(() => {});
         }
-        await this.checkAll({ onlyEnabled: true });
+        await this.checkAll({ onlyEnabled: true, runDiscovery: true });
       } catch (err) {
         console.error("[DomainManager] periodic health check failed:", err.message);
       }

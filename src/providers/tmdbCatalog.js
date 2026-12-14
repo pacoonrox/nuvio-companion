@@ -86,4 +86,17 @@ export class TmdbCatalogProvider {
       genres: (data.genres || []).map((g) => g.name),
     };
   }
+
+  async findByImdbId(imdbId, type = "movie") {
+    if (!this.enabled || !imdbId) return null;
+    const data = await this.#fetch(`/find/${encodeURIComponent(imdbId)}`, {
+      external_source: "imdb_id",
+    });
+    if (type === "series") {
+      const hit = data.tv_results?.[0] || data.movie_results?.[0];
+      return hit ? { mediaType: data.tv_results?.[0] ? "tv" : "movie", tmdbId: String(hit.id) } : null;
+    }
+    const hit = data.movie_results?.[0] || data.tv_results?.[0];
+    return hit ? { mediaType: data.movie_results?.[0] ? "movie" : "tv", tmdbId: String(hit.id) } : null;
+  }
 }
