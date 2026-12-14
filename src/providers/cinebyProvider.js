@@ -11,16 +11,71 @@ const DEFAULT_EMBED_ORIGIN = "https://vidnest.fun";
 const DEFAULT_API_ORIGIN = "https://promox.vidnest.fun";
 const DEFAULT_CIPHER_KEY = "K3p8vQ2mX9rL5wZ0fN7bG1sH4tJ6dC9_y8S3wM1nQ5pL2";
 
-// Verified multi-server backend routes (ordered by reliability & HLS quality)
+// Verified multi-server backend routes (queried in parallel, then live-probed & ranked best-to-worst)
 const BACKEND_SERVERS = [
-  { id: "beta", name: "Beta", moviePath: "/flixhq/movie/{tmdbId}", tvPath: "/flixhq/tv/{tmdbId}/{season}/{episode}" },
-  { id: "catflix", name: "Catflix", moviePath: "/yflix/movie/{tmdbId}", tvPath: "/yflix/tv/{tmdbId}/{season}/{episode}" },
-  { id: "filxer", name: "Filxer", moviePath: "/rogflix/movie/{tmdbId}", tvPath: "/rogflix/tv/{tmdbId}/{season}/{episode}" },
-  { id: "gama", name: "Gama", moviePath: "/vidzee/movie/{tmdbId}", tvPath: "/vidzee/tv/{tmdbId}/{season}/{episode}" },
-  { id: "lamda", name: "Lamda", moviePath: "/ophim/movie/{tmdbId}", tvPath: "/ophim/tv/{tmdbId}/{season}/{episode}" },
-  { id: "delta", name: "Delta", moviePath: "/allmovies/movie/{tmdbId}", tvPath: "/allmovies/tv/{tmdbId}/{season}/{episode}" },
-  { id: "hexa", name: "Hexa", moviePath: "/vidlink/movie/{tmdbId}", tvPath: "/vidlink/tv/{tmdbId}/{season}/{episode}" },
+  { id: "beta", name: "FlixHQ", moviePath: "/flixhq/movie/{tmdbId}", tvPath: "/flixhq/tv/{tmdbId}/{season}/{episode}" },
+  { id: "catflix", name: "YFlix", moviePath: "/yflix/movie/{tmdbId}", tvPath: "/yflix/tv/{tmdbId}/{season}/{episode}" },
+  { id: "filxer", name: "RogFlix", moviePath: "/rogflix/movie/{tmdbId}", tvPath: "/rogflix/tv/{tmdbId}/{season}/{episode}" },
+  { id: "gama", name: "VidZee", moviePath: "/vidzee/movie/{tmdbId}", tvPath: "/vidzee/tv/{tmdbId}/{season}/{episode}" },
+  { id: "lamda", name: "OPhim", moviePath: "/ophim/movie/{tmdbId}", tvPath: "/ophim/tv/{tmdbId}/{season}/{episode}" },
+  { id: "delta", name: "AllMovies", moviePath: "/allmovies/movie/{tmdbId}", tvPath: "/allmovies/tv/{tmdbId}/{season}/{episode}" },
+  { id: "hexa", name: "VidLink", moviePath: "/vidlink/movie/{tmdbId}", tvPath: "/vidlink/tv/{tmdbId}/{season}/{episode}" },
+  { id: "zeta", name: "NextGen", moviePath: "/nextgencloudfabric/movie/{tmdbId}", tvPath: "/nextgencloudfabric/tv/{tmdbId}/{season}/{episode}" },
+  { id: "sigma", name: "HollyMovie", moviePath: "/hollymoviehd/movie/{tmdbId}", tvPath: "/hollymoviehd/tv/{tmdbId}/{season}/{episode}" },
+  { id: "alfa", name: "PrimeSrc-Voe", moviePath: "/primesrc/movie/{tmdbId}?embed=voe", tvPath: "/primesrc/tv/{tmdbId}/{season}/{episode}?embed=voe" },
+  { id: "ophim", name: "PrimeSrc-Vidara", moviePath: "/primesrc/movie/{tmdbId}?embed=vidara", tvPath: "/primesrc/tv/{tmdbId}/{season}/{episode}?embed=vidara" },
 ];
+
+async function probeStreamCandidate(stream) {
+  const t0 = Date.now();
+  try {
+    const res = await fetch(stream.url, {
+      method: "GET",
+      redirect: "follow",
+      headers: {
+        "User-Agent": USER_AGENT,
+        ...(stream.headers || {}),
+        ...(stream.isHls ? {} : { Range: "bytes=0-1023" }),
+      },
+      signal: AbortSignal.timeout(2500),
+    });
+    const cdnLatencyMs = Date.now() - t0;
+    if (!res.ok) return { ...stream, _verified: false, _cdnMs: cdnLatencyMs };
+
+    let detectedRes = 0;
+    if (stream.isHls) {
+      const txt = (await res.text()).slice(0, 8192);
+      if (!txt.includes("#EXTM3U")) {
+        return { ...stream, _verified: false, _cdnMs: cdnLatencyMs };
+      }
+      const matches = [...txt.matchAll(/RESOLUTION=\d+x(\d+)/g)].map((m) => Number(m[1]));
+      if (matches.length > 0) detectedRes = Math.max(...matches);
+    }
+
+    let qualityLabel = stream.quality;
+    let bonus = 0;
+    if (detectedRes >= 2000) { qualityLabel = "4K"; bonus = 120; }
+    else if (detectedRes >= 1400) { qualityLabel = "1440p"; bonus = 95; }
+    else if (detectedRes >= 1000) { qualityLabel = "1080p"; bonus = 85; }
+    else if (detectedRes >= 700) { qualityLabel = "720p"; bonus = 55; }
+    else if (detectedRes > 0) { qualityLabel = `${detectedRes}p`; bonus = 30; }
+
+    // Faster CDN gets up to +25 bonus points
+    const speedBonus = Math.max(0, 25 - Math.floor(cdnLatencyMs / 100));
+
+    return {
+      ...stream,
+      quality: qualityLabel,
+      name: `Cineby · ${stream.server} (${qualityLabel})`,
+      title: `${stream.server} · ${qualityLabel} · ${cdnLatencyMs}ms`,
+      _verified: true,
+      _cdnMs: cdnLatencyMs,
+      _qualityScore: (bonus || stream._qualityScore) + speedBonus + (stream.isHls ? 10 : 0),
+    };
+  } catch {
+    return { ...stream, _verified: false, _cdnMs: Date.now() - t0 };
+  }
+}
 
 export function scoreStreamQuality(label = "", url = "") {
   const text = `${label} ${url}`.toLowerCase();
@@ -352,11 +407,15 @@ export class CinebyProvider {
       const failA = this.failedStreamUrls.get(a.url) || 0;
       const failB = this.failedStreamUrls.get(b.url) || 0;
       if (failA !== failB) return failA - failB;
-      return (b._qualityScore || 0) - (a._qualityScore || 0);
+      if (Boolean(a._verified) !== Boolean(b._verified)) return a._verified ? -1 : 1;
+      if ((b._qualityScore || 0) !== (a._qualityScore || 0)) {
+        return (b._qualityScore || 0) - (a._qualityScore || 0);
+      }
+      return (a._cdnMs || 9999) - (b._cdnMs || 9999);
     });
 
     return ranked.map((s) => {
-      const { _qualityScore, ...clean } = s;
+      const { _qualityScore, _verified, _cdnMs, ...clean } = s;
       if (adBlockEnabled && proxyBaseUrl && clean.isHls) {
         const reqHeaders = clean.headers || clean.behaviorHints?.proxyHeaders?.request || {};
         const params = new URLSearchParams({ url: clean.url });
@@ -406,7 +465,13 @@ export class CinebyProvider {
         collected = retryResults.flat();
       }
 
+      // Live-probe all candidate playlists in parallel (2.5s max) to drop dead 403/502
+      // streams and rank strictly from BEST (4K/1080p + lowest CDN ms) to WORST.
       if (collected.length > 0) {
+        const probed = await Promise.all(collected.map((s) => probeStreamCandidate(s)));
+        const verified = probed.filter((s) => s._verified);
+        collected = verified.length > 0 ? verified : probed;
+
         this.db?.upsertMediaBinding({
           providerId: this.id,
           contentId: identity.canonicalContentId,
@@ -414,7 +479,7 @@ export class CinebyProvider {
           tmdbId: identity.tmdbId,
           imdbId: identity.imdbId,
           domain: runtime.apiOrigin,
-          endpointProfile: collected[0].server || "beta",
+          endpointProfile: collected[0].server || "FlixHQ",
         });
         this.cache.set(cacheKey, { streams: collected, expiresAt: Date.now() + STREAM_CACHE_TTL_MS });
       }
