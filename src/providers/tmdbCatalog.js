@@ -130,6 +130,8 @@ export class TmdbCatalogProvider {
       releaseDate: fullDate || undefined,
       isUnreleased,
       imdbRating: item.vote_average ? Number(item.vote_average).toFixed(1) : undefined,
+      voteCount: typeof item.vote_count === "number" ? item.vote_count : undefined,
+      genreIds: Array.isArray(item.genre_ids) ? item.genre_ids : undefined,
       description: item.overview || "",
     };
   }
@@ -141,11 +143,27 @@ export class TmdbCatalogProvider {
     genre = "",
     studioId = "",
     networkId = "",
+    sortBy = "popularity.desc",
+    minRating = 0,
+    minVotes = 0,
     skip = 0,
   } = {}) {
     if (!this.enabled) return [];
     const mediaType = type === "series" ? "tv" : "movie";
     const page = Math.floor(Number(skip) / 20) + 1;
+
+    const filterExtras = {};
+    if (Number(minRating) > 0) filterExtras["vote_average.gte"] = Number(minRating);
+    if (Number(minVotes) > 0) {
+      filterExtras["vote_count.gte"] = Number(minVotes);
+    } else if (sortBy === "vote_average.desc") {
+      // Avoid 1-vote obscure entries dominating Top Rated
+      filterExtras["vote_count.gte"] = 200;
+    }
+    const effectiveSort =
+      sortBy === "newest"
+        ? mediaType === "tv" ? "first_air_date.desc" : "primary_release_date.desc"
+        : sortBy || "popularity.desc";
 
     let data;
     if (search) {
@@ -154,14 +172,16 @@ export class TmdbCatalogProvider {
       const id = studioId || resolveCatalogId(CATALOG_STUDIOS, genre);
       data = await this.#fetch("/discover/movie", {
         with_companies: id,
-        sort_by: "popularity.desc",
+        sort_by: effectiveSort,
+        ...filterExtras,
         page,
       });
     } else if (networkId || (category === "network" && resolveCatalogId(CATALOG_NETWORKS, genre))) {
       const id = networkId || resolveCatalogId(CATALOG_NETWORKS, genre);
       data = await this.#fetch("/discover/tv", {
         with_networks: id,
-        sort_by: "popularity.desc",
+        sort_by: effectiveSort,
+        ...filterExtras,
         page,
       });
     } else if (genre) {
@@ -169,7 +189,8 @@ export class TmdbCatalogProvider {
       const genreId = genreMap[genre] || genre;
       data = await this.#fetch(`/discover/${mediaType}`, {
         with_genres: genreId,
-        sort_by: "popularity.desc",
+        sort_by: effectiveSort,
+        ...filterExtras,
         page,
       });
     } else if (category === "upcoming") {
