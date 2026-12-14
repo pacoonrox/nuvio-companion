@@ -60,8 +60,8 @@ async function probeStreamCandidate(stream) {
     else if (detectedRes >= 700) { qualityLabel = "720p"; bonus = 55; }
     else if (detectedRes > 0) { qualityLabel = `${detectedRes}p`; bonus = 30; }
 
-    // Faster CDN gets up to +25 bonus points; FlixHQ gets explicit top priority when verified live
-    const speedBonus = Math.max(0, 25 - Math.floor(cdnLatencyMs / 100));
+    // Highest resolution is top priority, balanced with CDN speed for uninterrupted playback
+    const speedBonus = cdnLatencyMs > 1500 ? -15 : Math.max(0, 35 - Math.floor(cdnLatencyMs / 60));
     const providerPriorityBonus = stream.server === "FlixHQ" ? 30 : 0;
 
     return {

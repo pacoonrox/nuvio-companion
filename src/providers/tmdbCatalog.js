@@ -117,6 +117,8 @@ export class TmdbCatalogProvider {
   }
 
   #mapCatalogItem(item, mediaType) {
+    const fullDate = item.release_date || item.first_air_date || "";
+    const isUnreleased = Boolean(fullDate && fullDate > todayIso());
     return {
       id: `tmdb:${mediaType}:${item.id}`,
       type: mediaType === "tv" ? "series" : "movie",
@@ -124,7 +126,9 @@ export class TmdbCatalogProvider {
       poster: item.poster_path ? `${TMDB_IMG}/w500${item.poster_path}` : undefined,
       background: item.backdrop_path ? `${TMDB_IMG}/w1280${item.backdrop_path}` : undefined,
       posterShape: "poster",
-      releaseInfo: (item.release_date || item.first_air_date || "").slice(0, 4) || undefined,
+      releaseInfo: fullDate.slice(0, 4) || undefined,
+      releaseDate: fullDate || undefined,
+      isUnreleased,
       imdbRating: item.vote_average ? Number(item.vote_average).toFixed(1) : undefined,
       description: item.overview || "",
     };
@@ -236,6 +240,9 @@ export class TmdbCatalogProvider {
       .slice(0, 12)
       .map((item) => this.#mapCatalogItem(item, item.media_type === "tv" ? "tv" : mediaType));
 
+    const fullDate = data.release_date || data.first_air_date || "";
+    const isUnreleased = Boolean(fullDate && fullDate > todayIso());
+
     return {
       id: `tmdb:${mediaType}:${data.id}`,
       type: mediaType === "tv" ? "series" : "movie",
@@ -245,7 +252,9 @@ export class TmdbCatalogProvider {
       director: director || undefined,
       poster: data.poster_path ? `${TMDB_IMG}/w500${data.poster_path}` : undefined,
       background: data.backdrop_path ? `${TMDB_IMG}/w1280${data.backdrop_path}` : undefined,
-      releaseInfo: (data.release_date || data.first_air_date || "").slice(0, 4) || undefined,
+      releaseInfo: fullDate.slice(0, 4) || undefined,
+      releaseDate: fullDate || undefined,
+      isUnreleased,
       runtime: runtimeMin ? `${runtimeMin} min` : undefined,
       imdbRating: data.vote_average ? Number(data.vote_average).toFixed(1) : undefined,
       description: data.overview || "",
@@ -268,6 +277,7 @@ export class TmdbCatalogProvider {
   async getSeasonEpisodes(tmdbId, seasonNumber = 1) {
     if (!this.enabled) return [];
     const data = await this.#fetch(`/tv/${encodeURIComponent(tmdbId)}/season/${Number(seasonNumber)}`);
+    const today = todayIso();
     return (data.episodes || []).map((ep) => ({
       season: ep.season_number,
       episode: ep.episode_number,
@@ -275,6 +285,7 @@ export class TmdbCatalogProvider {
       overview: ep.overview || "",
       still: ep.still_path ? `${TMDB_IMG}/w780${ep.still_path}` : undefined,
       airDate: ep.air_date || "",
+      isUnreleased: Boolean(ep.air_date && ep.air_date > today),
       runtime: ep.runtime || 0,
       rating: ep.vote_average ? Number(ep.vote_average).toFixed(1) : undefined,
     }));
