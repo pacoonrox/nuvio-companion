@@ -450,6 +450,9 @@ export class CompanionDB {
         )
         .run(profileId, contentId, Number(season), Number(episode));
     }
+    this.db
+      .prepare(`DELETE FROM active_playback_sessions WHERE profile_id = ? AND content_id = ?`)
+      .run(profileId, contentId);
     return this.db
       .prepare(`DELETE FROM watch_progress WHERE profile_id = ? AND content_id = ?`)
       .run(profileId, contentId);

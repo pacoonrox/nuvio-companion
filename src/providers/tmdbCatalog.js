@@ -67,6 +67,21 @@ function todayIso() {
   return new Date().toISOString().slice(0, 10);
 }
 
+function resolveCatalogId(map, rawName) {
+  if (!rawName) return null;
+  if (map[rawName]) return map[rawName];
+  const trimmed = String(rawName).trim();
+  if (map[trimmed]) return map[trimmed];
+  const lower = trimmed.toLowerCase();
+  for (const [key, id] of Object.entries(map)) {
+    const kLower = key.toLowerCase();
+    if (kLower === lower || kLower.replace(/\+$/, "") === lower.replace(/\+$/, "")) {
+      return id;
+    }
+  }
+  return null;
+}
+
 export class TmdbCatalogProvider {
   constructor({ apiKey = "", readToken = "" } = {}) {
     this.apiKey = apiKey;
@@ -131,15 +146,15 @@ export class TmdbCatalogProvider {
     let data;
     if (search) {
       data = await this.#fetch(`/search/${mediaType}`, { query: search, page });
-    } else if (studioId || (category === "studio" && genre && CATALOG_STUDIOS[genre])) {
-      const id = studioId || CATALOG_STUDIOS[genre];
+    } else if (studioId || (category === "studio" && resolveCatalogId(CATALOG_STUDIOS, genre))) {
+      const id = studioId || resolveCatalogId(CATALOG_STUDIOS, genre);
       data = await this.#fetch("/discover/movie", {
         with_companies: id,
         sort_by: "popularity.desc",
         page,
       });
-    } else if (networkId || (category === "network" && genre && CATALOG_NETWORKS[genre])) {
-      const id = networkId || CATALOG_NETWORKS[genre];
+    } else if (networkId || (category === "network" && resolveCatalogId(CATALOG_NETWORKS, genre))) {
+      const id = networkId || resolveCatalogId(CATALOG_NETWORKS, genre);
       data = await this.#fetch("/discover/tv", {
         with_networks: id,
         sort_by: "popularity.desc",

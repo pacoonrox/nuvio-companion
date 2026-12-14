@@ -13,7 +13,16 @@ import { Readable } from "node:stream";
 const USER_AGENT =
   "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
-const DISGUISED_EXT_RE = /\.(?:webp|jpe?g|png|gif|svg|js|txt|css|html?|ico|woff2?|bmp)(?:$|\?)/i;
+const VALID_MEDIA_EXT_RE = /\.(?:m4s|mp4|m4v|m4a|ts|aac|cmfv|cmfa|vtt|webvtt)$/i;
+
+function needsSegmentProxy(url) {
+  try {
+    const pathname = new URL(url).pathname;
+    return !VALID_MEDIA_EXT_RE.test(pathname);
+  } catch {
+    return !VALID_MEDIA_EXT_RE.test(String(url || "").split("?")[0]);
+  }
+}
 
 export const AD_URL_PATTERNS = [
   /doubleclick\.net/i,
@@ -133,7 +142,7 @@ export function cleanHlsPlaylist(
           if (abs.toLowerCase().includes(".m3u8")) {
             return `URI="${wrapVariant(abs)}"`;
           }
-          if (isMap && segProxyBaseUrl && DISGUISED_EXT_RE.test(abs)) {
+          if (isMap && segProxyBaseUrl && needsSegmentProxy(abs)) {
             return `URI="${wrapSegment(abs, "init.mp4")}"`;
           }
           return `URI="${abs}"`;
@@ -155,9 +164,9 @@ export function cleanHlsPlaylist(
 
     if (absUrl.toLowerCase().includes(".m3u8")) {
       out.push(wrapVariant(absUrl));
-    } else if (segProxyBaseUrl && DISGUISED_EXT_RE.test(absUrl)) {
-      // Rewrite disguised image/js/txt/svg segment URLs so Apple AVPlayer receives
-      // valid video/iso.segment or video/mp2t MIME types without stalling.
+    } else if (segProxyBaseUrl && needsSegmentProxy(absUrl)) {
+      // Rewrite any non-standard/disguised segment URL (.json, .pdf, .xml, .webp, .woff, etc.)
+      // so Apple AVPlayer always receives valid video/iso.segment or video/mp2t MIME types.
       out.push(wrapSegment(absUrl, hasFmp4Map ? "seg.m4s" : "seg.ts"));
     } else {
       out.push(absUrl);

@@ -357,9 +357,11 @@ export class CinebyProvider {
     return identity;
   }
 
-  async #queryServer(server, identity, runtime) {
-    const coolUntil = this.serverCooldownUntil.get(server.id) || 0;
-    if (Date.now() < coolUntil) return [];
+  async #queryServer(server, identity, runtime, { ignoreCooldown = false } = {}) {
+    if (!ignoreCooldown) {
+      const coolUntil = this.serverCooldownUntil.get(server.id) || 0;
+      if (Date.now() < coolUntil) return [];
+    }
 
     const tpl = identity.mediaType === "tv" ? server.tvPath : server.moviePath;
     const path = tpl
@@ -376,7 +378,7 @@ export class CinebyProvider {
           Origin: runtime.embedOrigin,
           Accept: "application/json",
         },
-        signal: AbortSignal.timeout(7000),
+        signal: AbortSignal.timeout(5500),
       });
       if (res.status === 429 || res.status === 503) {
         const retrySec = Number(res.headers.get("retry-after") || 0);
@@ -457,11 +459,12 @@ export class CinebyProvider {
       );
       let collected = results.flat();
 
-      // Self-heal: if zero streams returned, refresh embed origin + API host + cipher key and retry once
+      // Self-heal: if zero streams returned, clear transient cooldowns, refresh runtime config, and retry all servers once
       if (collected.length === 0) {
+        this.serverCooldownUntil.clear();
         runtime = await this.refreshRuntimeConfig({ force: true });
         const retryResults = await Promise.all(
-          BACKEND_SERVERS.slice(0, 4).map((srv) => this.#queryServer(srv, identity, runtime))
+          BACKEND_SERVERS.map((srv) => this.#queryServer(srv, identity, runtime, { ignoreCooldown: true }))
         );
         collected = retryResults.flat();
       }
