@@ -167,6 +167,11 @@ export class TmdbCatalogProvider {
           page,
         });
       }
+    } else if (category === "trending_all") {
+      data = await this.#fetch("/trending/all/week", { page });
+      return (data.results || [])
+        .filter((item) => item.media_type === "movie" || item.media_type === "tv")
+        .map((item) => this.#mapCatalogItem(item, item.media_type));
     } else if (category === "trending") {
       data = await this.#fetch(`/trending/${mediaType}/week`, { page });
     } else {

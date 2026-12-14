@@ -481,14 +481,16 @@ app.get("/api/home", async (req, res) => {
     let shelves = [];
     let hero = null;
     if (tmdbProvider.enabled) {
-      const [popMovies, popSeries, upMovies, upSeries] = await Promise.all([
+      const [whatsHot, popMovies, popSeries, upMovies, upSeries] = await Promise.all([
+        tmdbProvider.getCatalog({ category: "trending_all" }).catch(() => []),
         tmdbProvider.getCatalog({ type: "movie", category: "popular" }).catch(() => []),
         tmdbProvider.getCatalog({ type: "series", category: "popular" }).catch(() => []),
         tmdbProvider.getCatalog({ type: "movie", category: "upcoming" }).catch(() => []),
         tmdbProvider.getCatalog({ type: "series", category: "upcoming" }).catch(() => []),
       ]);
-      hero = popMovies.find((m) => m.background) || popSeries.find((m) => m.background) || null;
+      hero = whatsHot.find((m) => m.background) || popMovies.find((m) => m.background) || null;
       shelves = [
+        { id: "whats_hot", title: "What's Hot", items: whatsHot },
         { id: "popular_movies", title: "Popular Movies", items: popMovies },
         { id: "popular_series", title: "Popular Series", items: popSeries },
         { id: "upcoming_movies", title: "Upcoming Movies", items: upMovies },
