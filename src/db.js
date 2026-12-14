@@ -101,6 +101,22 @@ export class CompanionDB {
 
       CREATE INDEX IF NOT EXISTS idx_media_bindings_imdb
         ON media_domain_bindings(provider_id, imdb_id);
+
+      CREATE TABLE IF NOT EXISTS favorites (
+        profile_id TEXT NOT NULL DEFAULT 'default',
+        content_id TEXT NOT NULL,
+        content_type TEXT NOT NULL DEFAULT 'movie',
+        title TEXT NOT NULL DEFAULT '',
+        poster TEXT DEFAULT '',
+        background TEXT DEFAULT '',
+        release_info TEXT DEFAULT '',
+        imdb_rating TEXT DEFAULT '',
+        added_at INTEGER NOT NULL,
+        PRIMARY KEY (profile_id, content_id)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_favorites_added
+        ON favorites(profile_id, added_at DESC);
     `);
 
     // Safe additive column migrations for existing databases
@@ -609,6 +625,58 @@ export class CompanionDB {
          LIMIT ?`
       )
       .all(providerId, limit);
+  }
+
+  addFavorite({
+    profileId = "default",
+    contentId,
+    contentType = "movie",
+    title = "",
+    poster = "",
+    background = "",
+    releaseInfo = "",
+    imdbRating = "",
+  }) {
+    const now = Date.now();
+    this.db
+      .prepare(
+        `INSERT INTO favorites (
+          profile_id, content_id, content_type, title, poster, background, release_info, imdb_rating, added_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(profile_id, content_id) DO UPDATE SET
+          title = CASE WHEN excluded.title != '' THEN excluded.title ELSE favorites.title END,
+          poster = CASE WHEN excluded.poster != '' THEN excluded.poster ELSE favorites.poster END,
+          background = CASE WHEN excluded.background != '' THEN excluded.background ELSE favorites.background END,
+          release_info = CASE WHEN excluded.release_info != '' THEN excluded.release_info ELSE favorites.release_info END,
+          imdb_rating = CASE WHEN excluded.imdb_rating != '' THEN excluded.imdb_rating ELSE favorites.imdb_rating END,
+          added_at = excluded.added_at`
+      )
+      .run(profileId, contentId, contentType, title, poster, background, releaseInfo, imdbRating, now);
+    return this.isFavorite(contentId, { profileId });
+  }
+
+  removeFavorite(contentId, { profileId = "default" } = {}) {
+    this.db
+      .prepare(`DELETE FROM favorites WHERE profile_id = ? AND content_id = ?`)
+      .run(profileId, contentId);
+  }
+
+  isFavorite(contentId, { profileId = "default" } = {}) {
+    const row = this.db
+      .prepare(`SELECT 1 FROM favorites WHERE profile_id = ? AND content_id = ?`)
+      .get(profileId, contentId);
+    return Boolean(row);
+  }
+
+  listFavorites({ profileId = "default", limit = 200 } = {}) {
+    return this.db
+      .prepare(
+        `SELECT * FROM favorites
+         WHERE profile_id = ?
+         ORDER BY added_at DESC
+         LIMIT ?`
+      )
+      .all(profileId, limit);
   }
 
   close() {

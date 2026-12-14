@@ -481,26 +481,11 @@ app.get("/api/home", async (req, res) => {
     let shelves = [];
     let hero = null;
     if (tmdbProvider.enabled) {
-      const [
-        popMovies,
-        popSeries,
-        upMovies,
-        upSeries,
-        appleTv,
-        netflix,
-        hbo,
-        paramount,
-        disney,
-      ] = await Promise.all([
+      const [popMovies, popSeries, upMovies, upSeries] = await Promise.all([
         tmdbProvider.getCatalog({ type: "movie", category: "popular" }).catch(() => []),
         tmdbProvider.getCatalog({ type: "series", category: "popular" }).catch(() => []),
         tmdbProvider.getCatalog({ type: "movie", category: "upcoming" }).catch(() => []),
         tmdbProvider.getCatalog({ type: "series", category: "upcoming" }).catch(() => []),
-        tmdbProvider.getCatalog({ type: "series", networkId: CATALOG_NETWORKS["Apple TV+"] }).catch(() => []),
-        tmdbProvider.getCatalog({ type: "series", networkId: CATALOG_NETWORKS.Netflix }).catch(() => []),
-        tmdbProvider.getCatalog({ type: "series", networkId: CATALOG_NETWORKS.HBO }).catch(() => []),
-        tmdbProvider.getCatalog({ type: "series", networkId: CATALOG_NETWORKS["Paramount+"] }).catch(() => []),
-        tmdbProvider.getCatalog({ type: "series", networkId: CATALOG_NETWORKS["Disney+"] }).catch(() => []),
       ]);
       hero = popMovies.find((m) => m.background) || popSeries.find((m) => m.background) || null;
       shelves = [
@@ -508,15 +493,17 @@ app.get("/api/home", async (req, res) => {
         { id: "popular_series", title: "Popular Series", items: popSeries },
         { id: "upcoming_movies", title: "Upcoming Movies", items: upMovies },
         { id: "upcoming_series", title: "Upcoming Series", items: upSeries },
-        { id: "apple_tv", title: "Apple TV+", items: appleTv },
-        { id: "netflix", title: "Netflix", items: netflix },
-        { id: "hbo", title: "HBO", items: hbo },
-        { id: "paramount", title: "Paramount+", items: paramount },
-        { id: "disney", title: "Disney+", items: disney },
       ].filter((s) => s.items.length > 0);
     }
 
-    res.json({ hero, continueWatching, nextUp, shelves });
+    res.json({
+      hero,
+      continueWatching,
+      nextUp,
+      networks: Object.keys(CATALOG_NETWORKS),
+      studios: Object.keys(CATALOG_STUDIOS),
+      shelves,
+    });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -588,10 +575,49 @@ app.get("/api/details/:type/:id", async (req, res) => {
       resume = db.getProgress(meta.id, { profileId, season: 0, episode: 0 });
     }
 
-    res.json({ meta, episodes, resume, seriesProgress });
+    const isFavorite = db.isFavorite(meta.id, { profileId });
+    res.json({ meta, episodes, resume, seriesProgress, isFavorite });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
+});
+
+app.get("/api/favorites", (req, res) => {
+  const profileId = String(req.query.profileId || "default");
+  const rows = db.listFavorites({ profileId });
+  const items = rows.map((r) => ({
+    id: r.content_id,
+    type: r.content_type,
+    name: r.title,
+    poster: r.poster || undefined,
+    background: r.background || undefined,
+    releaseInfo: r.release_info || undefined,
+    imdbRating: r.imdb_rating || undefined,
+  }));
+  res.json({ items });
+});
+
+app.post("/api/favorites", (req, res) => {
+  const b = req.body || {};
+  if (!b.contentId) return res.status(400).json({ error: "contentId is required" });
+  db.addFavorite({
+    profileId: b.profileId || "default",
+    contentId: String(b.contentId),
+    contentType: b.contentType || "movie",
+    title: b.title || "",
+    poster: b.poster || "",
+    background: b.background || "",
+    releaseInfo: b.releaseInfo || "",
+    imdbRating: b.imdbRating || "",
+  });
+  res.json({ isFavorite: true });
+});
+
+app.delete("/api/favorites/:contentId", (req, res) => {
+  const contentId = decodeURIComponent(req.params.contentId);
+  const profileId = String(req.query.profileId || "default");
+  db.removeFavorite(contentId, { profileId });
+  res.json({ isFavorite: false });
 });
 
 app.get("/api/play/:type/:id", async (req, res) => {
