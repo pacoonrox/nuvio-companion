@@ -143,8 +143,11 @@ export class TmdbCatalogProvider {
     category = "popular",
     search = "",
     genre = "",
+    genres = [],
     studioId = "",
     networkId = "",
+    studio = "",
+    network = "",
     sortBy = "popularity.desc",
     minRating = 0,
     minVotes = 0,
@@ -162,31 +165,51 @@ export class TmdbCatalogProvider {
       // Avoid 1-vote obscure entries dominating Top Rated
       filterExtras["vote_count.gte"] = 200;
     }
+
+    // Resolve multi-genre AND filter (e.g. ["Action", "Sci-Fi"] -> "28,878")
+    const genreList = Array.isArray(genres)
+      ? genres.filter((g) => g && g !== "All")
+      : String(genres || "")
+          .split(",")
+          .map((s) => s.trim())
+          .filter((g) => g && g !== "All");
+    const genreMap = mediaType === "tv" ? TV_GENRES : MOVIE_GENRES;
+    const resolvedGenreIds = genreList
+      .map((g) => genreMap[g] || MOVIE_GENRES[g] || TV_GENRES[g] || (/^\d+$/.test(g) ? g : null))
+      .filter(Boolean);
+    if (resolvedGenreIds.length > 0) {
+      filterExtras.with_genres = resolvedGenreIds.join(",");
+    }
+
     const effectiveSort =
       sortBy === "newest"
         ? mediaType === "tv" ? "first_air_date.desc" : "primary_release_date.desc"
         : sortBy || "popularity.desc";
 
+    const resolvedStudioId = studioId || resolveCatalogId(CATALOG_STUDIOS, studio || (category === "studio" ? genre : ""));
+    const resolvedNetworkId = networkId || resolveCatalogId(CATALOG_NETWORKS, network || (category === "network" ? genre : ""));
+
     let data;
     if (search) {
       data = await this.#fetch(`/search/${mediaType}`, { query: search, page });
-    } else if (studioId || (category === "studio" && resolveCatalogId(CATALOG_STUDIOS, genre))) {
-      const id = studioId || resolveCatalogId(CATALOG_STUDIOS, genre);
+    } else if (resolvedStudioId) {
       data = await this.#fetch("/discover/movie", {
-        with_companies: id,
+        with_companies: resolvedStudioId,
         sort_by: effectiveSort,
         ...filterExtras,
         page,
       });
-    } else if (networkId || (category === "network" && resolveCatalogId(CATALOG_NETWORKS, genre))) {
-      const id = networkId || resolveCatalogId(CATALOG_NETWORKS, genre);
+      return (data.results || []).map((item) => this.#mapCatalogItem(item, "movie"));
+    } else if (resolvedNetworkId) {
+      const id = resolvedNetworkId;
       if (id === "hallmark_mystery") {
         // Hallmark Movies & Mysteries (now Hallmark Mystery): mystery/crime films from Hallmark + key Hallmark mystery studios
+        const hmGenres = filterExtras.with_genres ? `9648,${filterExtras.with_genres}` : "9648|80";
         data = await this.#fetch("/discover/movie", {
           with_companies: "53015|4056|6435|6438|6345",
-          with_genres: "9648|80",
           sort_by: effectiveSort === "first_air_date.desc" ? "primary_release_date.desc" : effectiveSort,
           ...filterExtras,
+          with_genres: hmGenres,
           page,
         });
         return (data.results || []).map((item) => this.#mapCatalogItem(item, "movie"));
@@ -217,13 +240,14 @@ export class TmdbCatalogProvider {
         ...filterExtras,
         page,
       });
-    } else if (genre) {
-      const genreMap = mediaType === "tv" ? TV_GENRES : MOVIE_GENRES;
-      const genreId = genreMap[genre] || genre;
+      return (data.results || []).map((item) => this.#mapCatalogItem(item, "tv"));
+    } else if (genre || resolvedGenreIds.length > 0 || category === "discover") {
+      const singleGenreId = genre && genre !== "All" ? (genreMap[genre] || genre) : "";
+      const withGenres = filterExtras.with_genres || singleGenreId || undefined;
       data = await this.#fetch(`/discover/${mediaType}`, {
-        with_genres: genreId,
         sort_by: effectiveSort,
         ...filterExtras,
+        ...(withGenres ? { with_genres: withGenres } : {}),
         page,
       });
     } else if (category === "upcoming") {

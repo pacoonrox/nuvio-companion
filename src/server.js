@@ -531,21 +531,28 @@ app.get("/api/discover/filters", (_req, res) => {
 
 app.get("/api/discover/items", async (req, res) => {
   try {
-    const kind = String(req.query.kind || "genre");
+    const kind = String(req.query.kind || "discover");
     const type = String(req.query.type || "movie");
     const name = String(req.query.name || "");
+    const network = String(req.query.network || (kind === "network" ? name : ""));
+    const studio = String(req.query.studio || (kind === "studio" ? name : ""));
+    const genres = String(req.query.genres || (kind === "genre" ? name : ""));
     const sortBy = String(req.query.sortBy || "popularity.desc");
     const minRating = Number(req.query.minRating || 0);
     const minVotes = Number(req.query.minVotes || 0);
     const skip = Number(req.query.skip || 0);
-    let items = [];
-    if (kind === "studio") {
-      items = await tmdbProvider.getCatalog({ type: "movie", category: "studio", genre: name, sortBy, minRating, minVotes, skip });
-    } else if (kind === "network") {
-      items = await tmdbProvider.getCatalog({ type: "series", category: "network", genre: name, sortBy, minRating, minVotes, skip });
-    } else {
-      items = await tmdbProvider.getCatalog({ type, genre: name, sortBy, minRating, minVotes, skip });
-    }
+
+    const items = await tmdbProvider.getCatalog({
+      type: network ? "series" : studio ? "movie" : type,
+      category: "discover",
+      network,
+      studio,
+      genres,
+      sortBy,
+      minRating,
+      minVotes,
+      skip,
+    });
     res.json({ kind, type, name, items });
   } catch (err) {
     res.status(500).json({ items: [], error: err.message });
@@ -557,7 +564,11 @@ app.get("/api/search", async (req, res) => {
     const q = String(req.query.q || "").trim();
     const minRating = Number(req.query.minRating || 0);
     const minVotes = Number(req.query.minVotes || 0);
-    const genre = String(req.query.genre || "").trim();
+    const genresParam = String(req.query.genres || req.query.genre || "").trim();
+    const genreList = genresParam
+      .split(",")
+      .map((s) => s.trim())
+      .filter((g) => g && g !== "All");
     const sortBy = String(req.query.sortBy || "relevance");
     if (!q || !tmdbProvider.enabled) return res.json({ query: q, movies: [], series: [] });
     let [movies, series] = await Promise.all([
@@ -573,11 +584,13 @@ app.get("/api/search", async (req, res) => {
       if (minVotes > 0) {
         out = out.filter((m) => Number(m.voteCount || 0) >= minVotes);
       }
-      if (genre && genre !== "All") {
+      if (genreList.length > 0) {
         const gMap = isTv ? TV_GENRES : MOVIE_GENRES;
-        const gId = gMap[genre];
-        if (gId) {
-          out = out.filter((m) => Array.isArray(m.genreIds) && m.genreIds.includes(gId));
+        const requiredIds = genreList.map((g) => gMap[g] || MOVIE_GENRES[g] || TV_GENRES[g]).filter(Boolean);
+        if (requiredIds.length > 0) {
+          out = out.filter(
+            (m) => Array.isArray(m.genreIds) && requiredIds.every((id) => m.genreIds.includes(id))
+          );
         }
       }
       if (sortBy === "rating") {
