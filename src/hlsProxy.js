@@ -73,7 +73,8 @@ export function cleanHlsPlaylist(
     const params = new URLSearchParams({ url: absUrl });
     if (referer) params.set("referer", referer);
     if (origin) params.set("origin", origin);
-    return `${proxyBaseUrl}?${params.toString()}`;
+    const base = proxyBaseUrl.endsWith(".m3u8") ? proxyBaseUrl : `${proxyBaseUrl}/index.m3u8`;
+    return `${base}?${params.toString()}`;
   };
 
   const wrapSegment = (absUrl, filename) => {

@@ -343,6 +343,7 @@ app.get("/stream/:type/:id.json", async (req, res) => {
 });
 
 app.get("/proxy/hls", handleHlsProxyRequest);
+app.get("/proxy/hls/:filename", handleHlsProxyRequest);
 app.get("/proxy/seg/:filename", handleSegmentProxyRequest);
 
 app.post("/api/streams/report-failure", (req, res) => {
