@@ -34,6 +34,8 @@ export const CATALOG_NETWORKS = {
   AMC: 174,
   Showtime: 67,
   Starz: 318,
+  Hallmark: 384,
+  "Hallmark Mystery": "hallmark_mystery",
 };
 
 export const MOVIE_GENRES = {
@@ -178,6 +180,37 @@ export class TmdbCatalogProvider {
       });
     } else if (networkId || (category === "network" && resolveCatalogId(CATALOG_NETWORKS, genre))) {
       const id = networkId || resolveCatalogId(CATALOG_NETWORKS, genre);
+      if (id === "hallmark_mystery") {
+        // Hallmark Movies & Mysteries (now Hallmark Mystery): mystery/crime films from Hallmark + key Hallmark mystery studios
+        data = await this.#fetch("/discover/movie", {
+          with_companies: "53015|4056|6435|6438|6345",
+          with_genres: "9648|80",
+          sort_by: effectiveSort === "first_air_date.desc" ? "primary_release_date.desc" : effectiveSort,
+          ...filterExtras,
+          page,
+        });
+        return (data.results || []).map((item) => this.#mapCatalogItem(item, "movie"));
+      }
+      if (id === 384) {
+        // Hallmark Channel: blend Hallmark movies (749+) and Hallmark TV series
+        const [hmMovies, hmTv] = await Promise.all([
+          this.#fetch("/discover/movie", {
+            with_companies: "53015|4056|6435",
+            sort_by: effectiveSort === "first_air_date.desc" ? "primary_release_date.desc" : effectiveSort,
+            ...filterExtras,
+            page,
+          }).catch(() => ({ results: [] })),
+          this.#fetch("/discover/tv", {
+            with_networks: 384,
+            sort_by: effectiveSort,
+            ...filterExtras,
+            page,
+          }).catch(() => ({ results: [] })),
+        ]);
+        const mappedMovies = (hmMovies.results || []).slice(0, 14).map((m) => this.#mapCatalogItem(m, "movie"));
+        const mappedTv = (hmTv.results || []).slice(0, 10).map((t) => this.#mapCatalogItem(t, "tv"));
+        return [...mappedMovies, ...mappedTv];
+      }
       data = await this.#fetch("/discover/tv", {
         with_networks: id,
         sort_by: effectiveSort,
