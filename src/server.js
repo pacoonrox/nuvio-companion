@@ -489,7 +489,15 @@ app.get("/api/home", async (req, res) => {
         tmdbProvider.getCatalog({ type: "movie", category: "upcoming" }).catch(() => []),
         tmdbProvider.getCatalog({ type: "series", category: "upcoming" }).catch(() => []),
       ]);
-      hero = whatsHot.find((m) => m.background) || popMovies.find((m) => m.background) || null;
+      const releasedCandidates = [...whatsHot, ...popMovies, ...popSeries].filter(
+        (m) => m.background && !m.isUnreleased
+      );
+      const watchedIds = new Set(allProgress.map((p) => p.content_id));
+      hero =
+        releasedCandidates.find((m) => !watchedIds.has(m.id) && Number(m.imdbRating || 0) >= 7.2) ||
+        releasedCandidates.find((m) => !watchedIds.has(m.id)) ||
+        releasedCandidates[0] ||
+        null;
       shelves = [
         { id: "whats_hot", title: "What's Hot", items: whatsHot },
         { id: "popular_movies", title: "Popular Movies", items: popMovies },
