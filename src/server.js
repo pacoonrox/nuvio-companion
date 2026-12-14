@@ -4,7 +4,6 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { CompanionDB } from "./db.js";
 import { DomainManager } from "./domainManager.js";
-import { ArchiveOrgProvider } from "./providers/archiveOrg.js";
 import { TmdbCatalogProvider } from "./providers/tmdbCatalog.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -26,7 +25,6 @@ const domainManager = new DomainManager({
 });
 domainManager.startBackgroundChecks(HEALTH_CHECK_INTERVAL_SEC);
 
-const archiveProvider = new ArchiveOrgProvider(domainManager);
 const tmdbProvider = new TmdbCatalogProvider({
   apiKey: process.env.TMDB_API_KEY || "",
   readToken: process.env.TMDB_READ_TOKEN || "",
@@ -62,18 +60,6 @@ app.get("/manifest.json", (_req, res) => {
       id: "continue_watching",
       name: "Continue Watching",
     },
-    {
-      type: "movie",
-      id: "pd_movies",
-      name: "Public Domain Movies",
-      extra: [{ name: "search", isRequired: false }, { name: "skip", isRequired: false }],
-    },
-    {
-      type: "series",
-      id: "pd_series",
-      name: "Public Domain Classic TV",
-      extra: [{ name: "search", isRequired: false }, { name: "skip", isRequired: false }],
-    },
   ];
 
   if (tmdbProvider.enabled) {
@@ -96,12 +82,12 @@ app.get("/manifest.json", (_req, res) => {
   res.json({
     id: "io.pacoonrox.nuvio.companion",
     version: "0.1.0",
-    name: "Nuvio Companion (Public Domain & Sync)",
+    name: "Nuvio Companion",
     description:
-      "Standalone Seerr-style catalog, cross-Apple-TV watch progress sync, and domain-resilient public-domain stream provider.",
+      "Standalone Seerr-style catalog, cross-Apple-TV watch progress sync, and domain-resilient provider framework.",
     resources: ["catalog", "meta", "stream"],
     types: ["movie", "series"],
-    idPrefixes: ["ia:", "tmdb:"],
+    idPrefixes: ["tmdb:"],
     catalogs,
     behaviorHints: {
       configurable: false,
@@ -143,15 +129,6 @@ async function handleCatalog(req, res) {
       return res.json({ metas });
     }
 
-    if (id === "pd_movies" || id === "pd_series") {
-      const metas = await archiveProvider.getCatalog({
-        type: id === "pd_series" ? "series" : "movie",
-        search,
-        skip,
-      });
-      return res.json({ metas });
-    }
-
     if (id === "tmdb_trending_movies" || id === "tmdb_trending_series") {
       const metas = await tmdbProvider.getCatalog({
         type: id === "tmdb_trending_series" ? "series" : "movie",
@@ -178,9 +155,7 @@ app.get("/meta/:type/:id.json", async (req, res) => {
     const id = decodeURIComponent(req.params.id);
     let meta = null;
 
-    if (id.startsWith("ia:")) {
-      meta = await archiveProvider.getMeta(id, type);
-    } else if (id.startsWith("tmdb:")) {
+    if (id.startsWith("tmdb:")) {
       meta = await tmdbProvider.getMeta(id, type);
     }
 
@@ -206,14 +181,8 @@ app.get("/meta/:type/:id.json", async (req, res) => {
 
 app.get("/stream/:type/:id.json", async (req, res) => {
   try {
-    const id = decodeURIComponent(req.params.id);
-    let streams = [];
-
-    if (id.startsWith("ia:")) {
-      streams = await archiveProvider.getStreams(id);
-    }
-
-    res.json({ streams });
+    // No built-in stream providers configured; add custom providers via src/providers/
+    res.json({ streams: [] });
   } catch (err) {
     console.error("[stream] error:", err);
     res.status(500).json({ streams: [], error: err.message });

@@ -510,7 +510,7 @@
       <div class="pill-tabs" role="tablist">
         <button class="pill-tab active" data-tab="home" onclick="switchTab('home')">Home</button>
         <button class="pill-tab" data-tab="movies" onclick="switchTab('movies')">Movies</button>
-        <button class="pill-tab" data-tab="series" onclick="switchTab('series')">Classic TV</button>
+        <button class="pill-tab" data-tab="series" onclick="switchTab('series')">TV Shows</button>
         <button class="pill-tab" data-tab="status" onclick="switchTab('status')">Sync &amp; Health</button>
       </div>
 
@@ -523,10 +523,10 @@
     </nav>
 
     <div class="hero-content" id="heroContent">
-      <div class="hero-kicker" id="heroKicker">Featured · Public Domain</div>
-      <h1 class="hero-title" id="heroTitle">Loading Library...</h1>
+      <div class="hero-kicker" id="heroKicker">Nuvio Companion</div>
+      <h1 class="hero-title" id="heroTitle">Ready for Catalog &amp; Providers</h1>
       <div class="hero-meta" id="heroMeta"></div>
-      <p class="hero-desc" id="heroDesc">Standalone Apple TV companion catalog with cross-device resume sync and automatic domain failover.</p>
+      <p class="hero-desc" id="heroDesc">Standalone Apple TV companion backend with cross-device heartbeat sync and automatic domain failover. Configure TMDB_API_KEY for standalone movie &amp; TV catalogs.</p>
       <div class="hero-actions">
         <button class="btn btn-primary" id="heroPlayBtn" onclick="openHeroDetail()">&#9654; Play</button>
         <button class="btn btn-glass" onclick="openHeroDetail()">Details</button>
@@ -547,16 +547,16 @@
 
       <section class="shelf">
         <div class="shelf-header">
-          <h2 class="shelf-title">Public Domain Movies</h2>
-          <span class="shelf-sub">Direct MP4 · Internet Archive</span>
+          <h2 class="shelf-title">Trending Movies</h2>
+          <span class="shelf-sub">Standalone TMDB Catalog</span>
         </div>
         <div class="row-scroll" id="moviesRow"></div>
       </section>
 
       <section class="shelf">
         <div class="shelf-header">
-          <h2 class="shelf-title">Classic Television</h2>
-          <span class="shelf-sub">Public Domain Archive</span>
+          <h2 class="shelf-title">Trending TV Shows</h2>
+          <span class="shelf-sub">Standalone TMDB Catalog</span>
         </div>
         <div class="row-scroll" id="seriesRow"></div>
       </section>
@@ -758,8 +758,8 @@
 
     async function loadHomeShelves() {
       const [mRes, sRes] = await Promise.all([
-        fetch("/catalog/movie/pd_movies.json"),
-        fetch("/catalog/series/pd_series.json"),
+        fetch("/catalog/movie/tmdb_trending_movies.json"),
+        fetch("/catalog/series/tmdb_trending_series.json"),
       ]);
       moviesCache = (await mRes.json()).metas || [];
       seriesCache = (await sRes.json()).metas || [];
@@ -768,8 +768,16 @@
       const sRow = document.getElementById("seriesRow");
       mRow.innerHTML = "";
       sRow.innerHTML = "";
-      moviesCache.slice(0, 24).forEach((m) => mRow.appendChild(renderPosterCard(m)));
-      seriesCache.slice(0, 24).forEach((s) => sRow.appendChild(renderPosterCard(s)));
+      if (!moviesCache.length) {
+        mRow.innerHTML = `<span class="shelf-sub">Set TMDB_API_KEY in docker-compose.yml to populate the standalone movie catalog.</span>`;
+      } else {
+        moviesCache.slice(0, 24).forEach((m) => mRow.appendChild(renderPosterCard(m)));
+      }
+      if (!seriesCache.length) {
+        sRow.innerHTML = `<span class="shelf-sub">Set TMDB_API_KEY in docker-compose.yml to populate the standalone TV catalog.</span>`;
+      } else {
+        seriesCache.slice(0, 24).forEach((s) => sRow.appendChild(renderPosterCard(s)));
+      }
 
       if (moviesCache.length) setHero(moviesCache[0]);
     }
@@ -839,8 +847,8 @@
       document.getElementById("gridCount").textContent = "Searching...";
 
       const [mRes, sRes] = await Promise.all([
-        fetch(`/catalog/movie/pd_movies/search=${encodeURIComponent(q)}.json`),
-        fetch(`/catalog/series/pd_series/search=${encodeURIComponent(q)}.json`),
+        fetch(`/catalog/movie/tmdb_trending_movies/search=${encodeURIComponent(q)}.json`),
+        fetch(`/catalog/series/tmdb_trending_series/search=${encodeURIComponent(q)}.json`),
       ]);
       const results = [...((await mRes.json()).metas || []), ...((await sRes.json()).metas || [])];
       document.getElementById("gridCount").textContent = `${results.length} title(s)`;
