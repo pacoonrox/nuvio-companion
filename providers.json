@@ -1,0 +1,33 @@
+{
+  "remoteConfigUrl": "",
+  "remoteConfigRefreshSec": 1800,
+  "providers": [
+    {
+      "id": "archive_org",
+      "name": "Internet Archive (Public Domain)",
+      "type": "archive_org",
+      "enabled": true,
+      "domains": [
+        "https://archive.org"
+      ],
+      "healthPath": "/advancedsearch.php?q=mediatype:movies&rows=1&output=json",
+      "checkIntervalSec": 300,
+      "timeoutMs": 8000,
+      "notes": "Free public-domain feature films and classic TV from archive.org."
+    },
+    {
+      "id": "custom_example",
+      "name": "Custom Domain-Rotating Provider (Template)",
+      "type": "custom_http",
+      "enabled": false,
+      "domains": [
+        "https://mirror1.example.invalid",
+        "https://mirror2.example.invalid"
+      ],
+      "healthPath": "/",
+      "checkIntervalSec": 300,
+      "timeoutMs": 5000,
+      "notes": "Disabled template showing how to configure rotating domains with automatic failover."
+    }
+  ]
+}

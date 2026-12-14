@@ -1,0 +1,272 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Nuvio Companion — Catalog, Sync & Domain Health</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --panel: #1e293b;
+      --panel-hover: #273549;
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --accent: #6366f1;
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --err: #ef4444;
+      --border: #334155;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+    }
+    header {
+      background: rgba(15, 23, 42, 0.9);
+      border-bottom: 1px solid var(--border);
+      padding: 1rem 2rem;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 1rem;
+      position: sticky;
+      top: 0;
+      backdrop-filter: blur(10px);
+      z-index: 10;
+    }
+    h1 { margin: 0; font-size: 1.25rem; letter-spacing: -0.01em; }
+    .addon-pill {
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      padding: 0.4rem 0.75rem;
+      border-radius: 999px;
+      font-size: 0.85rem;
+    }
+    .addon-pill code { color: #a5b4fc; }
+    button {
+      background: var(--accent);
+      color: white;
+      border: none;
+      border-radius: 8px;
+      padding: 0.45rem 0.9rem;
+      font-size: 0.85rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button:hover { filter: brightness(1.1); }
+    button.secondary { background: var(--panel); border: 1px solid var(--border); }
+    main { max-width: 1200px; margin: 0 auto; padding: 1.5rem 2rem 3rem; }
+    section { margin-bottom: 2.25rem; }
+    h2 { font-size: 1.1rem; margin: 0 0 0.85rem; display: flex; align-items: center; justify-content: space-between; }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 1rem 1.25rem;
+    }
+    .provider-row {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 0.75rem;
+      padding: 0.75rem 0;
+      border-bottom: 1px solid var(--border);
+    }
+    .provider-row:last-child { border-bottom: none; }
+    .badge {
+      display: inline-block;
+      padding: 0.15rem 0.55rem;
+      border-radius: 999px;
+      font-size: 0.75rem;
+      font-weight: 600;
+    }
+    .badge.ok { background: rgba(34, 197, 94, 0.15); color: var(--ok); }
+    .badge.off { background: rgba(148, 163, 184, 0.15); color: var(--muted); }
+    .badge.err { background: rgba(239, 68, 68, 0.15); color: var(--err); }
+    .search-bar {
+      display: flex;
+      gap: 0.5rem;
+      margin-bottom: 1rem;
+    }
+    input[type="text"], select {
+      background: var(--panel);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 0.5rem 0.75rem;
+      font-size: 0.9rem;
+    }
+    input[type="text"] { flex: 1; }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(160px, 1fr));
+      gap: 1rem;
+    }
+    .poster-card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      overflow: hidden;
+      transition: transform 0.15s ease, border-color 0.15s ease;
+      cursor: pointer;
+    }
+    .poster-card:hover { transform: translateY(-3px); border-color: var(--accent); }
+    .poster-card img {
+      width: 100%;
+      aspect-ratio: 2 / 3;
+      object-fit: cover;
+      background: #0b1220;
+      display: block;
+    }
+    .poster-info { padding: 0.6rem 0.7rem; }
+    .poster-title {
+      font-size: 0.85rem;
+      font-weight: 600;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .poster-meta { font-size: 0.75rem; color: var(--muted); }
+    .muted { color: var(--muted); font-size: 0.85rem; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Nuvio Companion</h1>
+    <div class="addon-pill">
+      <span>NuvioTVOS Addon URL:</span>
+      <code id="manifestUrl"></code>
+      <button class="secondary" onclick="copyManifest()">Copy</button>
+    </div>
+  </header>
+
+  <main>
+    <section>
+      <h2>
+        <span>Provider &amp; Domain Health</span>
+        <button onclick="recheckProviders()">Check Domains Now</button>
+      </h2>
+      <div class="card" id="providersList"><span class="muted">Loading providers...</span></div>
+    </section>
+
+    <section>
+      <h2><span>Continue Watching (Cross-Apple-TV Sync)</span></h2>
+      <div class="card" id="progressList"><span class="muted">Loading progress...</span></div>
+    </section>
+
+    <section>
+      <h2><span>Standalone Catalog Preview</span></h2>
+      <div class="search-bar">
+        <select id="catalogSelect" onchange="loadCatalog()">
+          <option value="movie/pd_movies">Public Domain Movies (Internet Archive)</option>
+          <option value="series/pd_series">Public Domain Classic TV (Internet Archive)</option>
+        </select>
+        <input id="searchInput" type="text" placeholder="Search titles..." onkeydown="if(event.key==='Enter') loadCatalog()" />
+        <button onclick="loadCatalog()">Search</button>
+      </div>
+      <div class="grid" id="catalogGrid"></div>
+    </section>
+  </main>
+
+  <script>
+    const manifestUrl = `${window.location.origin}/manifest.json`;
+    document.getElementById("manifestUrl").textContent = manifestUrl;
+
+    function copyManifest() {
+      navigator.clipboard.writeText(manifestUrl);
+    }
+
+    async function loadProviders() {
+      const res = await fetch("/api/providers");
+      const data = await res.json();
+      const el = document.getElementById("providersList");
+      el.innerHTML = data.providers.map((p) => {
+        const h = p.health?.[0];
+        const statusBadge = !p.enabled
+          ? `<span class="badge off">Disabled</span>`
+          : h?.healthy
+            ? `<span class="badge ok">Healthy · ${h.latency_ms}ms</span>`
+            : `<span class="badge err">${h ? h.last_error || "Unhealthy" : "Pending"}</span>`;
+        return `
+          <div class="provider-row">
+            <div>
+              <strong>${p.name}</strong> <span class="muted">(${p.id})</span><br/>
+              <span class="muted">Active domain: <code>${p.activeDomain || "none"}</code></span>
+            </div>
+            <div>${statusBadge}</div>
+          </div>
+        `;
+      }).join("");
+    }
+
+    async function recheckProviders() {
+      await fetch("/api/providers/check", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ onlyEnabled: true }) });
+      await loadProviders();
+    }
+
+    async function loadProgress() {
+      const res = await fetch("/api/progress");
+      const data = await res.json();
+      const el = document.getElementById("progressList");
+      if (!data.items?.length) {
+        el.innerHTML = `<span class="muted">No active resume points yet. Watch progress synced from Apple TVs will appear here.</span>`;
+        return;
+      }
+      el.innerHTML = data.items.map((item) => {
+        const pct = item.duration_sec > 0 ? Math.round((item.position_sec / item.duration_sec) * 100) : 0;
+        return `
+          <div class="provider-row">
+            <div>
+              <strong>${item.title || item.content_id}</strong>
+              <span class="muted"> · ${item.device_name || "Apple TV"}</span>
+            </div>
+            <div class="muted">${Math.floor(item.position_sec / 60)}m (${pct}%)</div>
+          </div>
+        `;
+      }).join("");
+    }
+
+    async function loadCatalog() {
+      const [type, id] = document.getElementById("catalogSelect").value.split("/");
+      const q = document.getElementById("searchInput").value.trim();
+      const url = q
+        ? `/catalog/${type}/${id}/search=${encodeURIComponent(q)}.json`
+        : `/catalog/${type}/${id}.json`;
+      const grid = document.getElementById("catalogGrid");
+      grid.innerHTML = `<span class="muted">Loading catalog...</span>`;
+      const res = await fetch(url);
+      const data = await res.json();
+      grid.innerHTML = (data.metas || []).slice(0, 24).map((m) => `
+        <div class="poster-card" onclick="inspectItem('${m.type}', '${encodeURIComponent(m.id)}', '${(m.name || "").replace(/'/g, "\\'")}')">
+          <img src="${m.poster || ""}" alt="${m.name}" loading="lazy" />
+          <div class="poster-info">
+            <div class="poster-title" title="${m.name}">${m.name}</div>
+            <div class="poster-meta">${m.releaseInfo || m.type}</div>
+          </div>
+        </div>
+      `).join("");
+    }
+
+    async function inspectItem(type, encodedId, name) {
+      const res = await fetch(`/stream/${type}/${encodedId}.json`);
+      const data = await res.json();
+      const count = data.streams?.length || 0;
+      const first = data.streams?.[0]?.url || "No direct stream found";
+      alert(`${name}\n\nFound ${count} stream(s).\nPrimary URL:\n${first}`);
+    }
+
+    loadProviders();
+    loadProgress();
+    loadCatalog();
+  </script>
+</body>
+</html>

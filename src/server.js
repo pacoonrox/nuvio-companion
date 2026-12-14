@@ -1,0 +1,332 @@
+import express from "express";
+import cors from "cors";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { CompanionDB } from "./db.js";
+import { DomainManager } from "./domainManager.js";
+import { ArchiveOrgProvider } from "./providers/archiveOrg.js";
+import { TmdbCatalogProvider } from "./providers/tmdbCatalog.js";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const ROOT_DIR = path.resolve(__dirname, "..");
+
+const PORT = Number(process.env.PORT || 7080);
+const DATA_DIR = process.env.DATA_DIR || path.join(ROOT_DIR, "data");
+const DB_PATH = path.join(DATA_DIR, "companion.db");
+const PROVIDERS_PATH = process.env.PROVIDERS_CONFIG_PATH || path.join(ROOT_DIR, "providers.json");
+const REMOTE_CONFIG_URL = process.env.PROVIDERS_CONFIG_URL || "";
+const HEALTH_CHECK_INTERVAL_SEC = Number(process.env.HEALTH_CHECK_INTERVAL_SEC || 300);
+
+const db = new CompanionDB(DB_PATH);
+const domainManager = new DomainManager({
+  configPath: PROVIDERS_PATH,
+  defaultConfigPath: path.join(ROOT_DIR, "providers.json"),
+  db,
+  remoteConfigUrl: REMOTE_CONFIG_URL,
+});
+domainManager.startBackgroundChecks(HEALTH_CHECK_INTERVAL_SEC);
+
+const archiveProvider = new ArchiveOrgProvider(domainManager);
+const tmdbProvider = new TmdbCatalogProvider({
+  apiKey: process.env.TMDB_API_KEY || "",
+  readToken: process.env.TMDB_READ_TOKEN || "",
+});
+
+const app = express();
+app.use(cors());
+app.use(express.json({ limit: "1mb" }));
+app.use(express.static(path.join(ROOT_DIR, "public")));
+
+// Helper to parse Stremio extra path segment like "search=matrix&skip=20"
+function parseExtra(extraParam = "") {
+  const result = {};
+  if (!extraParam) return result;
+  for (const part of extraParam.split("&")) {
+    const idx = part.indexOf("=");
+    if (idx === -1) continue;
+    const key = decodeURIComponent(part.slice(0, idx));
+    const val = decodeURIComponent(part.slice(idx + 1));
+    result[key] = val;
+  }
+  return result;
+}
+
+// ---------------------------------------------------------------------------
+// Stremio / Nuvio Addon Protocol Endpoints
+// ---------------------------------------------------------------------------
+
+app.get("/manifest.json", (_req, res) => {
+  const catalogs = [
+    {
+      type: "movie",
+      id: "continue_watching",
+      name: "Continue Watching",
+    },
+    {
+      type: "movie",
+      id: "pd_movies",
+      name: "Public Domain Movies",
+      extra: [{ name: "search", isRequired: false }, { name: "skip", isRequired: false }],
+    },
+    {
+      type: "series",
+      id: "pd_series",
+      name: "Public Domain Classic TV",
+      extra: [{ name: "search", isRequired: false }, { name: "skip", isRequired: false }],
+    },
+  ];
+
+  if (tmdbProvider.enabled) {
+    catalogs.unshift(
+      {
+        type: "movie",
+        id: "tmdb_trending_movies",
+        name: "Trending Movies",
+        extra: [{ name: "search", isRequired: false }, { name: "skip", isRequired: false }],
+      },
+      {
+        type: "series",
+        id: "tmdb_trending_series",
+        name: "Trending TV Shows",
+        extra: [{ name: "search", isRequired: false }, { name: "skip", isRequired: false }],
+      }
+    );
+  }
+
+  res.json({
+    id: "io.pacoonrox.nuvio.companion",
+    version: "0.1.0",
+    name: "Nuvio Companion (Public Domain & Sync)",
+    description:
+      "Standalone Seerr-style catalog, cross-Apple-TV watch progress sync, and domain-resilient public-domain stream provider.",
+    resources: ["catalog", "meta", "stream"],
+    types: ["movie", "series"],
+    idPrefixes: ["ia:", "tmdb:"],
+    catalogs,
+    behaviorHints: {
+      configurable: false,
+      configurationRequired: false,
+    },
+  });
+});
+
+async function handleCatalog(req, res) {
+  try {
+    const { type, id } = req.params;
+    const extra = parseExtra(req.params.extra || "");
+    const search = extra.search || req.query.search || "";
+    const skip = Number(extra.skip || req.query.skip || 0);
+
+    if (id === "continue_watching") {
+      const items = db.listProgress({ includeCompleted: false, limit: 40 });
+      const metas = items.map((row) => ({
+        id: row.content_id,
+        type: row.content_type || "movie",
+        name: row.title || row.content_id,
+        poster: row.poster || undefined,
+        description:
+          row.duration_sec > 0
+            ? `Resume at ${Math.floor(row.position_sec / 60)}m / ${Math.floor(row.duration_sec / 60)}m`
+            : `Resume at ${Math.floor(row.position_sec / 60)}m`,
+      }));
+      return res.json({ metas });
+    }
+
+    if (id === "pd_movies" || id === "pd_series") {
+      const metas = await archiveProvider.getCatalog({
+        type: id === "pd_series" ? "series" : "movie",
+        search,
+        skip,
+      });
+      return res.json({ metas });
+    }
+
+    if (id === "tmdb_trending_movies" || id === "tmdb_trending_series") {
+      const metas = await tmdbProvider.getCatalog({
+        type: id === "tmdb_trending_series" ? "series" : "movie",
+        category: "trending",
+        search,
+        skip,
+      });
+      return res.json({ metas });
+    }
+
+    res.json({ metas: [] });
+  } catch (err) {
+    console.error("[catalog] error:", err);
+    res.status(500).json({ metas: [], error: err.message });
+  }
+}
+
+app.get("/catalog/:type/:id.json", handleCatalog);
+app.get("/catalog/:type/:id/:extra.json", handleCatalog);
+
+app.get("/meta/:type/:id.json", async (req, res) => {
+  try {
+    const { type } = req.params;
+    const id = decodeURIComponent(req.params.id);
+    let meta = null;
+
+    if (id.startsWith("ia:")) {
+      meta = await archiveProvider.getMeta(id, type);
+    } else if (id.startsWith("tmdb:")) {
+      meta = await tmdbProvider.getMeta(id, type);
+    }
+
+    if (!meta) return res.status(404).json({ meta: null });
+
+    const progress = db.getProgress(id);
+    if (progress) {
+      meta.companionProgress = {
+        positionSec: progress.position_sec,
+        durationSec: progress.duration_sec,
+        completed: Boolean(progress.completed),
+        updatedAt: progress.updated_at,
+        deviceName: progress.device_name,
+      };
+    }
+
+    res.json({ meta });
+  } catch (err) {
+    console.error("[meta] error:", err);
+    res.status(500).json({ meta: null, error: err.message });
+  }
+});
+
+app.get("/stream/:type/:id.json", async (req, res) => {
+  try {
+    const id = decodeURIComponent(req.params.id);
+    let streams = [];
+
+    if (id.startsWith("ia:")) {
+      streams = await archiveProvider.getStreams(id);
+    }
+
+    res.json({ streams });
+  } catch (err) {
+    console.error("[stream] error:", err);
+    res.status(500).json({ streams: [], error: err.message });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Watch Progress & History Sync API (Cross-Apple-TV)
+// ---------------------------------------------------------------------------
+
+app.get("/api/health", (_req, res) => {
+  res.json({
+    ok: true,
+    service: "nuvio-companion",
+    version: "0.1.0",
+    tmdbEnabled: tmdbProvider.enabled,
+    uptimeSec: Math.floor(process.uptime()),
+  });
+});
+
+app.get("/api/progress", (req, res) => {
+  const profileId = String(req.query.profileId || "default");
+  const includeCompleted = req.query.includeCompleted === "true";
+  const limit = Math.min(200, Number(req.query.limit || 50));
+  const items = db.listProgress({ profileId, includeCompleted, limit });
+  res.json({ profileId, items });
+});
+
+app.get("/api/progress/:contentId", (req, res) => {
+  const contentId = decodeURIComponent(req.params.contentId);
+  const profileId = String(req.query.profileId || "default");
+  const season = Number(req.query.season || 0);
+  const episode = Number(req.query.episode || 0);
+  const item = db.getProgress(contentId, { profileId, season, episode });
+  if (!item) return res.status(404).json({ error: "Not found" });
+  res.json(item);
+});
+
+app.put("/api/progress/:contentId", (req, res) => {
+  const contentId = decodeURIComponent(req.params.contentId);
+  const body = req.body || {};
+  const saved = db.upsertProgress({
+    profileId: body.profileId || "default",
+    contentId,
+    contentType: body.contentType || "movie",
+    title: body.title || "",
+    poster: body.poster || "",
+    season: body.season ?? 0,
+    episode: body.episode ?? 0,
+    positionSec: body.positionSec ?? 0,
+    durationSec: body.durationSec ?? 0,
+    completed: body.completed,
+    deviceName: body.deviceName || "",
+  });
+  res.json(saved);
+});
+
+app.delete("/api/progress/:contentId", (req, res) => {
+  const contentId = decodeURIComponent(req.params.contentId);
+  const profileId = String(req.query.profileId || "default");
+  const season = req.query.season !== undefined ? Number(req.query.season) : undefined;
+  const episode = req.query.episode !== undefined ? Number(req.query.episode) : undefined;
+  db.deleteProgress(contentId, { profileId, season, episode });
+  res.json({ deleted: true });
+});
+
+app.get("/api/history", (req, res) => {
+  const profileId = String(req.query.profileId || "default");
+  const limit = Math.min(500, Number(req.query.limit || 100));
+  res.json({ profileId, items: db.listHistory({ profileId, limit }) });
+});
+
+// ---------------------------------------------------------------------------
+// Provider & Domain-Rotation Management API
+// ---------------------------------------------------------------------------
+
+app.get("/api/providers", (_req, res) => {
+  res.json({
+    remoteConfigUrl: domainManager.remoteConfigUrl || null,
+    providers: domainManager.getStatusSummary(),
+  });
+});
+
+app.post("/api/providers/check", async (req, res) => {
+  try {
+    const onlyEnabled = req.body?.onlyEnabled !== false;
+    const results = await domainManager.checkAll({ onlyEnabled });
+    res.json({ checkedAt: Date.now(), results });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.put("/api/providers/:id/domains", async (req, res) => {
+  try {
+    const { domains } = req.body || {};
+    if (!Array.isArray(domains)) {
+      return res.status(400).json({ error: "domains must be an array of URLs" });
+    }
+    const updated = domainManager.updateProviderDomains(req.params.id, domains);
+    const check = await domainManager.checkProvider(req.params.id);
+    res.json({ provider: updated, check });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.post("/api/providers/reload", async (_req, res) => {
+  try {
+    let remote = { synced: false };
+    if (domainManager.remoteConfigUrl) {
+      remote = await domainManager.syncRemoteConfig();
+    } else {
+      domainManager.loadConfig();
+    }
+    const checks = await domainManager.checkAll({ onlyEnabled: true });
+    res.json({ reloaded: true, remote, checks });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.listen(PORT, "0.0.0.0", () => {
+  console.log(`[nuvio-companion] listening on http://0.0.0.0:${PORT}`);
+  console.log(`[nuvio-companion] Nuvio/Stremio manifest: http://0.0.0.0:${PORT}/manifest.json`);
+  console.log(`[nuvio-companion] SQLite DB: ${DB_PATH}`);
+});
