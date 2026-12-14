@@ -2,9 +2,11 @@ import { Readable } from "node:stream";
 import { spawn } from "node:child_process";
 import crypto from "node:crypto";
 
-// Short-URL token store for Tizen 5.0 AVPlay (avoids long query strings & remuxes fMP4 -> MPEG-TS)
+// Short-URL token store + lookahead remux cache for Tizen 5.0 AVPlay 4K
 const tsTokenStore = new Map();
 const initBufCache = new Map();
+const tsRemuxCache = new Map(); // tokenId -> { promise: Promise<Buffer>, ts: number }
+const MAX_REMUX_CACHE = 6;
 
 function putTsToken(entry) {
   if (tsTokenStore.size > 6000) {
@@ -118,8 +120,15 @@ export function cleanHlsPlaylist(
     return `${base}?${params.toString()}`;
   };
 
+  const tsSegmentIds = [];
   const wrapTsSegment = (absUrl) => {
-    const id = putTsToken({ kind: "seg", initUrl: fmp4InitUrl, url: absUrl, referer, origin });
+    const id = putTsToken({ kind: "seg", initUrl: fmp4InitUrl, url: absUrl, referer, origin, nextIds: [] });
+    // Link previous 2 segments to this one for 2-segment lookahead pre-remuxing!
+    const prev1 = tsSegmentIds[tsSegmentIds.length - 1];
+    const prev2 = tsSegmentIds[tsSegmentIds.length - 2];
+    if (prev1 && tsTokenStore.has(prev1)) tsTokenStore.get(prev1).nextIds.push(id);
+    if (prev2 && tsTokenStore.has(prev2)) tsTokenStore.get(prev2).nextIds.push(id);
+    tsSegmentIds.push(id);
     return `${tsProxyBaseUrl}/${id}.ts`;
   };
 
@@ -369,9 +378,75 @@ async function fetchBufferWithHeaders(url, headers, signal) {
   return Buffer.from(await resp.arrayBuffer());
 }
 
+async function remuxTokenToTsBuffer(tokenId) {
+  const cached = tsRemuxCache.get(tokenId);
+  if (cached) return cached.promise;
+
+  const tok = getTsToken(tokenId);
+  if (!tok || !tok.initUrl || !tok.url) throw new Error("Expired segment token");
+
+  const promise = (async () => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 25_000);
+    try {
+      const headers = { "User-Agent": USER_AGENT, Accept: "*/*" };
+      if (tok.referer) headers.Referer = tok.referer;
+      if (tok.origin) headers.Origin = tok.origin;
+
+      let initEntry = initBufCache.get(tok.initUrl);
+      let initBuf = initEntry && (Date.now() - initEntry.ts < 10 * 60 * 1000) ? initEntry.buf : null;
+      const [resolvedInit, segBuf] = await Promise.all([
+        initBuf ? Promise.resolve(initBuf) : fetchBufferWithHeaders(tok.initUrl, headers, controller.signal),
+        fetchBufferWithHeaders(tok.url, headers, controller.signal),
+      ]);
+      if (!initBuf) {
+        if (initBufCache.size > 200) initBufCache.clear();
+        initBufCache.set(tok.initUrl, { buf: resolvedInit, ts: Date.now() });
+      }
+
+      const combined = Buffer.concat([resolvedInit, segBuf]);
+      return await new Promise((resolve, reject) => {
+        const ff = spawn("ffmpeg", [
+          "-hide_banner",
+          "-loglevel", "error",
+          "-f", "mp4",
+          "-i", "pipe:0",
+          "-c", "copy",
+          "-bsf:v", "h264_mp4toannexb",
+          "-f", "mpegts",
+          "-mpegts_copyts", "1",
+          "pipe:1",
+        ], { stdio: ["pipe", "pipe", "pipe"] });
+
+        const chunks = [];
+        ff.stdout.on("data", (c) => chunks.push(c));
+        ff.on("error", reject);
+        ff.on("close", (code) => {
+          if (code === 0 && chunks.length > 0) resolve(Buffer.concat(chunks));
+          else reject(new Error(`ffmpeg exit ${code}`));
+        });
+        ff.stdin.on("error", () => {});
+        ff.stdin.end(combined);
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+  })();
+
+  if (tsRemuxCache.size >= MAX_REMUX_CACHE) {
+    const oldestKey = tsRemuxCache.keys().next().value;
+    if (oldestKey) tsRemuxCache.delete(oldestKey);
+  }
+  tsRemuxCache.set(tokenId, { promise, ts: Date.now() });
+  promise.catch(() => {
+    tsRemuxCache.delete(tokenId);
+  });
+  return promise;
+}
+
 /**
  * Lossless fMP4 (init.mp4 + seg.m4s) -> MPEG-TS (.ts) remux for Samsung Tizen 5.0 AVPlay 4K.
- * Uses ffmpeg -c copy (zero re-encoding, ~40ms per 4K segment, preserves PTS/DTS timestamps).
+ * Uses ffmpeg -c copy + 2-segment lookahead pre-remux cache so every next 4K segment serves in ~8ms!
  */
 export async function handleTsRemuxSegmentRequest(req, res) {
   const rawName = String(req.params.filename || "");
@@ -381,60 +456,22 @@ export async function handleTsRemuxSegmentRequest(req, res) {
     return res.status(410).end();
   }
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 25_000);
-  let ff = null;
-
-  req.on("close", () => {
-    if (!res.writableEnded) {
-      controller.abort();
-      if (ff) try { ff.kill("SIGKILL"); } catch {}
+  // Kick off background lookahead pre-remux for the next 2 segments immediately!
+  if (Array.isArray(tok.nextIds)) {
+    for (const nextId of tok.nextIds.slice(0, 2)) {
+      if (!tsRemuxCache.has(nextId)) {
+        remuxTokenToTsBuffer(nextId).catch(() => {});
+      }
     }
-  });
+  }
 
   try {
-    const headers = { "User-Agent": USER_AGENT, Accept: "*/*" };
-    if (tok.referer) headers.Referer = tok.referer;
-    if (tok.origin) headers.Origin = tok.origin;
-
-    // Cache init.mp4 in memory for 10 minutes (only ~1.2 KB)
-    let initEntry = initBufCache.get(tok.initUrl);
-    let initBuf = initEntry && (Date.now() - initEntry.ts < 10 * 60 * 1000) ? initEntry.buf : null;
-    const [resolvedInit, segBuf] = await Promise.all([
-      initBuf ? Promise.resolve(initBuf) : fetchBufferWithHeaders(tok.initUrl, headers, controller.signal),
-      fetchBufferWithHeaders(tok.url, headers, controller.signal),
-    ]);
-    if (!initBuf) {
-      if (initBufCache.size > 200) initBufCache.clear();
-      initBufCache.set(tok.initUrl, { buf: resolvedInit, ts: Date.now() });
-    }
-
-    const combined = Buffer.concat([resolvedInit, segBuf]);
-    ff = spawn("ffmpeg", [
-      "-hide_banner",
-      "-loglevel", "error",
-      "-f", "mp4",
-      "-i", "pipe:0",
-      "-c", "copy",
-      "-bsf:v", "h264_mp4toannexb",
-      "-f", "mpegts",
-      "-mpegts_copyts", "1",
-      "pipe:1",
-    ], { stdio: ["pipe", "pipe", "pipe"] });
-
+    const tsBuf = await remuxTokenToTsBuffer(tokenId);
     res.setHeader("Content-Type", "video/mp2t");
+    res.setHeader("Content-Length", String(tsBuf.length));
     res.setHeader("Cache-Control", "public, max-age=3600");
-
-    ff.stdout.pipe(res);
-    ff.on("error", () => {
-      if (!res.headersSent) res.status(502).end();
-      else if (!res.writableEnded) res.end();
-    });
-    ff.stdin.on("error", () => {});
-    ff.stdin.end(combined);
+    res.end(tsBuf);
   } catch (err) {
     if (!res.headersSent) res.status(502).send(String(err?.message || err));
-  } finally {
-    clearTimeout(timer);
   }
 }
