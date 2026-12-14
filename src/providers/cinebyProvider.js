@@ -54,15 +54,17 @@ async function probeStreamCandidate(stream) {
 
     let qualityLabel = stream.quality;
     let bonus = 0;
-    if (detectedRes >= 2000) { qualityLabel = "4K"; bonus = 120; }
-    else if (detectedRes >= 1400) { qualityLabel = "1440p"; bonus = 95; }
-    else if (detectedRes >= 1000) { qualityLabel = "1080p"; bonus = 85; }
-    else if (detectedRes >= 700) { qualityLabel = "720p"; bonus = 55; }
-    else if (detectedRes > 0) { qualityLabel = `${detectedRes}p`; bonus = 30; }
+    // Strict resolution tier bands (100+ pts apart) so 4K ALWAYS beats 1080p,
+    // and 1080p ALWAYS beats 720p; CDN speed breaks ties within the same tier.
+    if (detectedRes >= 2000) { qualityLabel = "4K"; bonus = 500; }
+    else if (detectedRes >= 1400) { qualityLabel = "1440p"; bonus = 400; }
+    else if (detectedRes >= 1000) { qualityLabel = "1080p"; bonus = 300; }
+    else if (detectedRes >= 700) { qualityLabel = "720p"; bonus = 120; }
+    else if (detectedRes > 0) { qualityLabel = `${detectedRes}p`; bonus = 40; }
 
-    // Highest resolution is top priority, balanced with CDN speed for uninterrupted playback
-    const speedBonus = cdnLatencyMs > 1500 ? -15 : Math.max(0, 35 - Math.floor(cdnLatencyMs / 60));
-    const providerPriorityBonus = stream.server === "FlixHQ" ? 30 : 0;
+    // Within the same resolution tier, favor faster CDN and verified FlixHQ stability
+    const speedBonus = cdnLatencyMs > 1800 ? -10 : Math.max(0, 35 - Math.floor(cdnLatencyMs / 60));
+    const providerPriorityBonus = stream.server === "FlixHQ" ? 30 : stream.server === "AllMovies" ? 10 : 0;
 
     return {
       ...stream,
@@ -80,14 +82,14 @@ async function probeStreamCandidate(stream) {
 
 export function scoreStreamQuality(label = "", url = "") {
   const text = `${label} ${url}`.toLowerCase();
-  if (/(?:2160p|4k|uhd)/i.test(text)) return 100;
-  if (/(?:1440p|2k)/i.test(text)) return 85;
-  if (/(?:1080p|fhd|full\s*hd)/i.test(text)) return 75;
-  if (/\bauto\b|adaptive|master\.(?:m3u8|txt)|\/hls\//i.test(text)) return 70;
-  if (/(?:720p|\bhd\b)/i.test(text)) return 50;
-  if (/(?:480p|\bsd\b)/i.test(text)) return 30;
-  if (/(?:360p)/i.test(text)) return 15;
-  return url.toLowerCase().includes(".m3u8") || url.toLowerCase().includes("/hls/") ? 65 : 40;
+  if (/(?:2160p|4k|uhd)/i.test(text)) return 500;
+  if (/(?:1440p|2k)/i.test(text)) return 400;
+  if (/(?:1080p|fhd|full\s*hd)/i.test(text)) return 300;
+  if (/\bauto\b|adaptive|master\.(?:m3u8|txt)|\/hls\//i.test(text)) return 220;
+  if (/(?:720p|\bhd\b)/i.test(text)) return 120;
+  if (/(?:480p|\bsd\b)/i.test(text)) return 40;
+  if (/(?:360p)/i.test(text)) return 20;
+  return url.toLowerCase().includes(".m3u8") || url.toLowerCase().includes("/hls/") ? 200 : 140;
 }
 
 function parseStremioId(rawId, type = "movie") {
