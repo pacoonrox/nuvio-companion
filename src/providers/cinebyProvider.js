@@ -11,20 +11,28 @@ const DEFAULT_EMBED_ORIGIN = "https://vidnest.fun";
 const DEFAULT_API_ORIGIN = "https://promox.vidnest.fun";
 const DEFAULT_CIPHER_KEY = "K3p8vQ2mX9rL5wZ0fN7bG1sH4tJ6dC9_y8S3wM1nQ5pL2";
 
-// Verified multi-server backend routes (queried in parallel, then live-probed & ranked best-to-worst)
+// Live-benchmarked multi-server backend routes (queried in parallel, live-probed & ranked best-to-worst)
 const BACKEND_SERVERS = [
   { id: "beta", name: "FlixHQ", moviePath: "/flixhq/movie/{tmdbId}", tvPath: "/flixhq/tv/{tmdbId}/{season}/{episode}" },
-  { id: "catflix", name: "YFlix", moviePath: "/yflix/movie/{tmdbId}", tvPath: "/yflix/tv/{tmdbId}/{season}/{episode}" },
-  { id: "filxer", name: "RogFlix", moviePath: "/rogflix/movie/{tmdbId}", tvPath: "/rogflix/tv/{tmdbId}/{season}/{episode}" },
-  { id: "gama", name: "VidZee", moviePath: "/vidzee/movie/{tmdbId}", tvPath: "/vidzee/tv/{tmdbId}/{season}/{episode}" },
-  { id: "lamda", name: "OPhim", moviePath: "/ophim/movie/{tmdbId}", tvPath: "/ophim/tv/{tmdbId}/{season}/{episode}" },
   { id: "delta", name: "AllMovies", moviePath: "/allmovies/movie/{tmdbId}", tvPath: "/allmovies/tv/{tmdbId}/{season}/{episode}" },
-  { id: "hexa", name: "VidLink", moviePath: "/vidlink/movie/{tmdbId}", tvPath: "/vidlink/tv/{tmdbId}/{season}/{episode}" },
-  { id: "zeta", name: "NextGen", moviePath: "/nextgencloudfabric/movie/{tmdbId}", tvPath: "/nextgencloudfabric/tv/{tmdbId}/{season}/{episode}" },
-  { id: "sigma", name: "HollyMovie", moviePath: "/hollymoviehd/movie/{tmdbId}", tvPath: "/hollymoviehd/tv/{tmdbId}/{season}/{episode}" },
+  { id: "filxer", name: "RogFlix", moviePath: "/rogflix/movie/{tmdbId}", tvPath: "/rogflix/tv/{tmdbId}/{season}/{episode}" },
+  { id: "catflix", name: "YFlix", moviePath: "/yflix/movie/{tmdbId}", tvPath: "/yflix/tv/{tmdbId}/{season}/{episode}" },
+  { id: "prime", name: "PrimeSrc-Direct", moviePath: "/primesrc/movie/{tmdbId}", tvPath: "/primesrc/tv/{tmdbId}/{season}/{episode}" },
   { id: "alfa", name: "PrimeSrc-Voe", moviePath: "/primesrc/movie/{tmdbId}?embed=voe", tvPath: "/primesrc/tv/{tmdbId}/{season}/{episode}?embed=voe" },
-  { id: "ophim", name: "PrimeSrc-Vidara", moviePath: "/primesrc/movie/{tmdbId}?embed=vidara", tvPath: "/primesrc/tv/{tmdbId}/{season}/{episode}?embed=vidara" },
+  { id: "lamda", name: "OPhim", moviePath: "/ophim/movie/{tmdbId}", tvPath: "/ophim/tv/{tmdbId}/{season}/{episode}" },
+  { id: "gama", name: "VidZee", moviePath: "/vidzee/movie/{tmdbId}", tvPath: "/vidzee/tv/{tmdbId}/{season}/{episode}" },
 ];
+
+const SERVER_RELIABILITY_BONUS = {
+  FlixHQ: 40,
+  AllMovies: 20,
+  RogFlix: 15,
+  YFlix: 12,
+  "PrimeSrc-Direct": 10,
+  "PrimeSrc-Voe": 8,
+  OPhim: 4,
+  VidZee: 4,
+};
 
 async function probeStreamCandidate(stream) {
   const t0 = Date.now();
@@ -62,9 +70,9 @@ async function probeStreamCandidate(stream) {
     else if (detectedRes >= 700) { qualityLabel = "720p"; bonus = 120; }
     else if (detectedRes > 0) { qualityLabel = `${detectedRes}p`; bonus = 40; }
 
-    // Within the same resolution tier, favor faster CDN and verified FlixHQ stability
+    // Within the same resolution tier, favor faster CDN and benchmark-verified server stability
     const speedBonus = cdnLatencyMs > 1800 ? -10 : Math.max(0, 35 - Math.floor(cdnLatencyMs / 60));
-    const providerPriorityBonus = stream.server === "FlixHQ" ? 30 : stream.server === "AllMovies" ? 10 : 0;
+    const providerPriorityBonus = SERVER_RELIABILITY_BONUS[stream.server] || 0;
 
     return {
       ...stream,
@@ -194,6 +202,8 @@ function extractStreamsFromDecrypted(payload, server, embedOrigin) {
 
   const pushCandidate = (url, quality, itemHeaders = {}, streamType = "") => {
     if (!url || !/^https?:\/\//i.test(url) || isAdUrl(url)) return;
+    // Apple tvOS AVPlayer cannot play .mkv containers natively — skip them to avoid wasted failover attempts
+    if (/\.mkv(?:$|\?)/i.test(url)) return;
     const isHls =
       streamType === "hls" ||
       url.toLowerCase().includes(".m3u8") ||
