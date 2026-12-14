@@ -119,16 +119,27 @@ async function handleCatalog(req, res) {
 
     if (id === "continue_watching") {
       const items = db.listProgress({ includeCompleted: false, limit: 40 });
-      const metas = items.map((row) => ({
-        id: row.content_id,
-        type: row.content_type || "movie",
-        name: row.title || row.content_id,
-        poster: row.poster || undefined,
-        description:
-          row.duration_sec > 0
+      const metas = items.map((row) => {
+        const epTag = row.season > 0 || row.episode > 0
+          ? `S${String(row.season).padStart(2, "0")}E${String(row.episode).padStart(2, "0")}`
+          : "";
+        const timeStr = row.position_sec > 0
+          ? row.duration_sec > 0
             ? `Resume at ${Math.floor(row.position_sec / 60)}m / ${Math.floor(row.duration_sec / 60)}m`
-            : `Resume at ${Math.floor(row.position_sec / 60)}m`,
-      }));
+            : `Resume at ${Math.floor(row.position_sec / 60)}m`
+          : epTag
+            ? `Up Next: ${epTag}`
+            : "Continue Watching";
+        return {
+          id: row.content_id,
+          type: row.content_type || (epTag ? "series" : "movie"),
+          name: epTag ? `${row.title || row.content_id} · ${epTag}` : (row.title || row.content_id),
+          poster: row.poster || undefined,
+          description: [epTag && row.episode_title ? `${epTag}: ${row.episode_title}` : epTag, timeStr]
+            .filter(Boolean)
+            .join(" — "),
+        };
+      });
       return res.json({ metas });
     }
 
@@ -241,6 +252,44 @@ app.get("/api/progress/:contentId", (req, res) => {
   res.json(item);
 });
 
+app.post("/api/playback/heartbeat", (req, res) => {
+  const body = req.body || {};
+  if (!body.contentId) {
+    return res.status(400).json({ error: "contentId is required" });
+  }
+  const result = db.recordHeartbeat({
+    sessionId: body.sessionId,
+    profileId: body.profileId || "default",
+    contentId: String(body.contentId),
+    contentType: body.contentType || "movie",
+    title: body.title || "",
+    poster: body.poster || "",
+    season: body.season ?? 0,
+    episode: body.episode ?? 0,
+    episodeTitle: body.episodeTitle || "",
+    nextSeason: body.nextSeason ?? 0,
+    nextEpisode: body.nextEpisode ?? 0,
+    positionSec: body.positionSec ?? 0,
+    durationSec: body.durationSec ?? 0,
+    state: body.state || "playing",
+    deviceName: body.deviceName || "Apple TV",
+  });
+  res.json(result);
+});
+
+app.get("/api/playback/active", (req, res) => {
+  const profileId = req.query.profileId ? String(req.query.profileId) : undefined;
+  const ttlMs = Math.min(300_000, Math.max(5_000, Number(req.query.ttlMs || 45_000)));
+  const sessions = db.listActiveSessions({ profileId, ttlMs });
+  res.json({ count: sessions.length, sessions });
+});
+
+app.get("/api/series/:contentId/progress", (req, res) => {
+  const contentId = decodeURIComponent(req.params.contentId);
+  const profileId = String(req.query.profileId || "default");
+  res.json(db.getSeriesProgress(contentId, { profileId }));
+});
+
 app.put("/api/progress/:contentId", (req, res) => {
   const contentId = decodeURIComponent(req.params.contentId);
   const body = req.body || {};
@@ -252,6 +301,7 @@ app.put("/api/progress/:contentId", (req, res) => {
     poster: body.poster || "",
     season: body.season ?? 0,
     episode: body.episode ?? 0,
+    episodeTitle: body.episodeTitle || "",
     positionSec: body.positionSec ?? 0,
     durationSec: body.durationSec ?? 0,
     completed: body.completed,

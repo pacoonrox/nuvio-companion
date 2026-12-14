@@ -595,6 +595,11 @@
       </div>
 
       <div class="glass-panel">
+        <h2 class="shelf-title" style="margin-bottom:0.75rem;">Active Playback Heartbeats (Now Playing)</h2>
+        <div id="activeSessionsList"><span class="shelf-sub">No active players right now.</span></div>
+      </div>
+
+      <div class="glass-panel">
         <h2 class="shelf-title" style="margin-bottom:0.75rem;">Watch Progress &amp; Resume Points</h2>
         <div id="progressTable"><span class="shelf-sub">Loading watch progress...</span></div>
       </div>
@@ -699,6 +704,7 @@
       items.forEach((p) => {
         const pct = p.duration_sec > 0 ? Math.min(100, Math.round((p.position_sec / p.duration_sec) * 100)) : 0;
         const remainMin = p.duration_sec > 0 ? Math.max(0, Math.round((p.duration_sec - p.position_sec) / 60)) : 0;
+        const epTag = p.season > 0 || p.episode > 0 ? `S${String(p.season).padStart(2, "0")}E${String(p.episode).padStart(2, "0")} · ` : "";
         const card = document.createElement("div");
         card.className = "upnext-card";
         card.innerHTML = `
@@ -706,7 +712,7 @@
             <img src="${p.poster || ""}" alt="${p.title || p.content_id}" loading="lazy" />
             <div class="upnext-overlay">
               <div class="upnext-title">${p.title || p.content_id}</div>
-              <div class="upnext-meta">${remainMin ? `${remainMin}m left` : `${Math.floor(p.position_sec / 60)}m watched`} · ${p.device_name || "Apple TV"}</div>
+              <div class="upnext-meta">${epTag}${remainMin ? `${remainMin}m left` : (p.position_sec > 0 ? `${Math.floor(p.position_sec / 60)}m watched` : "Up Next")} · ${p.device_name || "Apple TV"}</div>
               <div class="progress-track"><div class="progress-fill" style="width:${pct}%"></div></div>
             </div>
           </div>
@@ -717,10 +723,34 @@
 
       table.innerHTML = items.map((p) => {
         const pct = p.duration_sec > 0 ? Math.round((p.position_sec / p.duration_sec) * 100) : 0;
+        const epTag = p.season > 0 || p.episode > 0 ? ` · S${String(p.season).padStart(2, "0")}E${String(p.episode).padStart(2, "0")}` : "";
         return `
           <div class="status-row">
-            <div><strong>${p.title || p.content_id}</strong> <span class="shelf-sub">· ${p.device_name || "Apple TV"}</span></div>
+            <div><strong>${p.title || p.content_id}${epTag}</strong> <span class="shelf-sub">· ${p.device_name || "Apple TV"}</span></div>
             <div class="shelf-sub">${Math.floor(p.position_sec / 60)}m (${pct}%)</div>
+          </div>
+        `;
+      }).join("");
+    }
+
+    async function loadActiveSessions() {
+      const res = await fetch("/api/playback/active");
+      const data = await res.json();
+      const el = document.getElementById("activeSessionsList");
+      if (!data.sessions?.length) {
+        el.innerHTML = `<span class="shelf-sub">No active players pulsing right now.</span>`;
+        return;
+      }
+      el.innerHTML = data.sessions.map((s) => {
+        const epTag = s.season > 0 || s.episode > 0 ? ` · S${String(s.season).padStart(2, "0")}E${String(s.episode).padStart(2, "0")}` : "";
+        const ageSec = Math.max(0, Math.round((Date.now() - s.last_heartbeat_at) / 1000));
+        return `
+          <div class="status-row">
+            <div>
+              <strong>${s.title || s.content_id}${epTag}</strong>
+              <span class="shelf-sub"> · ${s.device_name || "Apple TV"} · ${Math.floor(s.position_sec / 60)}m</span>
+            </div>
+            <div><span class="badge ok">${s.state} · ${ageSec}s ago</span></div>
           </div>
         `;
       }).join("");
@@ -791,6 +821,7 @@
       }
       if (tab === "status") {
         loadProviders();
+        loadActiveSessions();
         loadUpNext();
       }
     }
@@ -873,6 +904,7 @@
         row.querySelectorAll("button")[0].onclick = () => {
           video.src = s.url;
           video.classList.remove("hidden");
+          attachWebPlayerHeartbeats(item);
           video.play().catch(() => {});
         };
         row.querySelectorAll("button")[1].onclick = () => {
@@ -883,10 +915,60 @@
       });
     }
 
+    let activeHeartbeatTimer = null;
+    let activePlaybackItem = null;
+
+    function sendWebHeartbeat(state) {
+      const video = document.getElementById("inlinePlayer");
+      if (!activePlaybackItem || !video) return;
+      fetch("/api/playback/heartbeat", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          contentId: activePlaybackItem.id,
+          contentType: activePlaybackItem.type || "movie",
+          title: activePlaybackItem.name || activePlaybackItem.id,
+          poster: activePlaybackItem.poster || "",
+          positionSec: Number.isFinite(video.currentTime) ? video.currentTime : 0,
+          durationSec: Number.isFinite(video.duration) ? video.duration : 0,
+          state,
+          deviceName: "Web Browser",
+        }),
+      }).catch(() => {});
+    }
+
+    function stopWebHeartbeat() {
+      if (activeHeartbeatTimer) {
+        clearInterval(activeHeartbeatTimer);
+        activeHeartbeatTimer = null;
+      }
+      if (activePlaybackItem) {
+        sendWebHeartbeat("stopped");
+        activePlaybackItem = null;
+        loadUpNext();
+      }
+    }
+
+    function attachWebPlayerHeartbeats(item) {
+      stopWebHeartbeat();
+      activePlaybackItem = item;
+      const video = document.getElementById("inlinePlayer");
+      video.onplay = () => {
+        sendWebHeartbeat("playing");
+        if (!activeHeartbeatTimer) {
+          activeHeartbeatTimer = setInterval(() => sendWebHeartbeat("playing"), 10000);
+        }
+      };
+      video.onpause = () => sendWebHeartbeat("paused");
+      video.onseeked = () => sendWebHeartbeat(video.paused ? "paused" : "playing");
+      video.onended = () => stopWebHeartbeat();
+    }
     function closeModal() {
+      stopWebHeartbeat();
       const video = document.getElementById("inlinePlayer");
       video.pause();
       video.src = "";
+      video.classList.add("hidden");
       document.getElementById("detailModal").classList.remove("open");
     }
 
@@ -895,6 +977,7 @@
     loadUpNext();
     loadHomeShelves();
     loadProviders();
+    loadActiveSessions();
   </script>
 </body>
 </html>

@@ -21,6 +21,7 @@ export class CompanionDB {
         poster TEXT DEFAULT '',
         season INTEGER NOT NULL DEFAULT 0,
         episode INTEGER NOT NULL DEFAULT 0,
+        episode_title TEXT DEFAULT '',
         position_sec REAL NOT NULL DEFAULT 0,
         duration_sec REAL NOT NULL DEFAULT 0,
         completed INTEGER NOT NULL DEFAULT 0,
@@ -40,10 +41,30 @@ export class CompanionDB {
         title TEXT NOT NULL DEFAULT '',
         season INTEGER NOT NULL DEFAULT 0,
         episode INTEGER NOT NULL DEFAULT 0,
+        episode_title TEXT DEFAULT '',
         position_sec REAL NOT NULL DEFAULT 0,
         duration_sec REAL NOT NULL DEFAULT 0,
         device_name TEXT DEFAULT '',
         watched_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS active_playback_sessions (
+        session_id TEXT PRIMARY KEY,
+        profile_id TEXT NOT NULL DEFAULT 'default',
+        content_id TEXT NOT NULL,
+        content_type TEXT NOT NULL DEFAULT 'movie',
+        title TEXT NOT NULL DEFAULT '',
+        poster TEXT DEFAULT '',
+        season INTEGER NOT NULL DEFAULT 0,
+        episode INTEGER NOT NULL DEFAULT 0,
+        episode_title TEXT DEFAULT '',
+        position_sec REAL NOT NULL DEFAULT 0,
+        duration_sec REAL NOT NULL DEFAULT 0,
+        state TEXT NOT NULL DEFAULT 'playing',
+        device_name TEXT DEFAULT '',
+        started_at INTEGER NOT NULL,
+        last_heartbeat_at INTEGER NOT NULL,
+        last_history_at INTEGER NOT NULL DEFAULT 0
       );
 
       CREATE TABLE IF NOT EXISTS provider_domain_health (
@@ -58,6 +79,18 @@ export class CompanionDB {
         PRIMARY KEY (provider_id, domain)
       );
     `);
+
+    // Safe additive column migrations for existing databases
+    for (const alter of [
+      "ALTER TABLE watch_progress ADD COLUMN episode_title TEXT DEFAULT ''",
+      "ALTER TABLE watch_history ADD COLUMN episode_title TEXT DEFAULT ''",
+    ]) {
+      try {
+        this.db.exec(alter);
+      } catch {
+        // Column already exists
+      }
+    }
   }
 
   upsertProgress({
@@ -68,70 +101,223 @@ export class CompanionDB {
     poster = "",
     season = 0,
     episode = 0,
+    episodeTitle = "",
     positionSec = 0,
     durationSec = 0,
     completed,
     deviceName = "",
+    logHistory = true,
   }) {
     const now = Date.now();
+    const s = Number(season) || 0;
+    const e = Number(episode) || 0;
+    const pos = Number(positionSec) || 0;
+    const dur = Number(durationSec) || 0;
     const isCompleted =
       typeof completed === "boolean"
         ? completed ? 1 : 0
-        : durationSec > 0 && positionSec / durationSec >= 0.9
+        : dur > 0 && pos / dur >= 0.9
           ? 1
           : 0;
 
-    const stmt = this.db.prepare(`
-      INSERT INTO watch_progress (
-        profile_id, content_id, content_type, title, poster,
-        season, episode, position_sec, duration_sec, completed, device_name, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(profile_id, content_id, season, episode) DO UPDATE SET
-        content_type = excluded.content_type,
-        title = CASE WHEN excluded.title != '' THEN excluded.title ELSE watch_progress.title END,
-        poster = CASE WHEN excluded.poster != '' THEN excluded.poster ELSE watch_progress.poster END,
-        position_sec = excluded.position_sec,
-        duration_sec = CASE WHEN excluded.duration_sec > 0 THEN excluded.duration_sec ELSE watch_progress.duration_sec END,
-        completed = excluded.completed,
-        device_name = excluded.device_name,
-        updated_at = excluded.updated_at
-    `);
-    stmt.run(
-      profileId,
-      contentId,
-      contentType,
-      title,
-      poster,
-      Number(season) || 0,
-      Number(episode) || 0,
-      Number(positionSec) || 0,
-      Number(durationSec) || 0,
-      isCompleted,
-      deviceName,
-      now
-    );
-
     this.db
       .prepare(
-        `INSERT INTO watch_history (
-          profile_id, content_id, content_type, title, season, episode,
-          position_sec, duration_sec, device_name, watched_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        `INSERT INTO watch_progress (
+          profile_id, content_id, content_type, title, poster,
+          season, episode, episode_title, position_sec, duration_sec, completed, device_name, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(profile_id, content_id, season, episode) DO UPDATE SET
+          content_type = excluded.content_type,
+          title = CASE WHEN excluded.title != '' THEN excluded.title ELSE watch_progress.title END,
+          poster = CASE WHEN excluded.poster != '' THEN excluded.poster ELSE watch_progress.poster END,
+          episode_title = CASE WHEN excluded.episode_title != '' THEN excluded.episode_title ELSE watch_progress.episode_title END,
+          position_sec = excluded.position_sec,
+          duration_sec = CASE WHEN excluded.duration_sec > 0 THEN excluded.duration_sec ELSE watch_progress.duration_sec END,
+          completed = excluded.completed,
+          device_name = excluded.device_name,
+          updated_at = excluded.updated_at`
       )
       .run(
         profileId,
         contentId,
         contentType,
         title,
-        Number(season) || 0,
-        Number(episode) || 0,
-        Number(positionSec) || 0,
-        Number(durationSec) || 0,
+        poster,
+        s,
+        e,
+        episodeTitle,
+        pos,
+        dur,
+        isCompleted,
         deviceName,
         now
       );
 
-    return this.getProgress(contentId, { profileId, season, episode });
+    if (logHistory) {
+      this.db
+        .prepare(
+          `INSERT INTO watch_history (
+            profile_id, content_id, content_type, title, season, episode, episode_title,
+            position_sec, duration_sec, device_name, watched_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(profileId, contentId, contentType, title, s, e, episodeTitle, pos, dur, deviceName, now);
+    }
+
+    return this.getProgress(contentId, { profileId, season: s, episode: e });
+  }
+
+  /**
+   * Processes a periodic playback heartbeat pulse from an Apple TV or web player.
+   * Updates the live session table, persists resume progress, throttles history writes,
+   * and advances series "Up Next" when an episode completes.
+   */
+  recordHeartbeat({
+    sessionId,
+    profileId = "default",
+    contentId,
+    contentType = "movie",
+    title = "",
+    poster = "",
+    season = 0,
+    episode = 0,
+    episodeTitle = "",
+    nextSeason = 0,
+    nextEpisode = 0,
+    positionSec = 0,
+    durationSec = 0,
+    state = "playing",
+    deviceName = "Apple TV",
+  }) {
+    const now = Date.now();
+    const s = Number(season) || 0;
+    const e = Number(episode) || 0;
+    const sid = sessionId || `${profileId}:${deviceName}:${contentId}:S${s}E${e}`;
+    const existing = this.db
+      .prepare(`SELECT started_at, last_history_at, state FROM active_playback_sessions WHERE session_id = ?`)
+      .get(sid);
+
+    const shouldLogHistory =
+      !existing ||
+      existing.state !== state ||
+      state === "stopped" ||
+      now - (existing.last_history_at || 0) >= 60_000;
+
+    const progress = this.upsertProgress({
+      profileId,
+      contentId,
+      contentType: s > 0 || e > 0 ? "series" : contentType,
+      title,
+      poster,
+      season: s,
+      episode: e,
+      episodeTitle,
+      positionSec,
+      durationSec,
+      deviceName,
+      logHistory: shouldLogHistory,
+    });
+
+    // If an episode just completed and the player knows the next episode, seed Up Next
+    let nextUp = null;
+    if (progress?.completed && Number(nextSeason) > 0 && Number(nextEpisode) > 0) {
+      const alreadyTracked = this.getProgress(contentId, {
+        profileId,
+        season: Number(nextSeason),
+        episode: Number(nextEpisode),
+      });
+      if (!alreadyTracked) {
+        nextUp = this.upsertProgress({
+          profileId,
+          contentId,
+          contentType: "series",
+          title,
+          poster,
+          season: Number(nextSeason),
+          episode: Number(nextEpisode),
+          episodeTitle: "",
+          positionSec: 0,
+          durationSec: 0,
+          completed: false,
+          deviceName,
+          logHistory: false,
+        });
+      }
+    }
+
+    if (state === "stopped") {
+      this.db.prepare(`DELETE FROM active_playback_sessions WHERE session_id = ?`).run(sid);
+    } else {
+      this.db
+        .prepare(
+          `INSERT INTO active_playback_sessions (
+            session_id, profile_id, content_id, content_type, title, poster,
+            season, episode, episode_title, position_sec, duration_sec,
+            state, device_name, started_at, last_heartbeat_at, last_history_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(session_id) DO UPDATE SET
+            title = CASE WHEN excluded.title != '' THEN excluded.title ELSE active_playback_sessions.title END,
+            poster = CASE WHEN excluded.poster != '' THEN excluded.poster ELSE active_playback_sessions.poster END,
+            season = excluded.season,
+            episode = excluded.episode,
+            episode_title = CASE WHEN excluded.episode_title != '' THEN excluded.episode_title ELSE active_playback_sessions.episode_title END,
+            position_sec = excluded.position_sec,
+            duration_sec = CASE WHEN excluded.duration_sec > 0 THEN excluded.duration_sec ELSE active_playback_sessions.duration_sec END,
+            state = excluded.state,
+            device_name = excluded.device_name,
+            last_heartbeat_at = excluded.last_heartbeat_at,
+            last_history_at = CASE WHEN ? = 1 THEN excluded.last_heartbeat_at ELSE active_playback_sessions.last_history_at END`
+        )
+        .run(
+          sid,
+          profileId,
+          contentId,
+          s > 0 || e > 0 ? "series" : contentType,
+          title,
+          poster,
+          s,
+          e,
+          episodeTitle,
+          Number(positionSec) || 0,
+          Number(durationSec) || 0,
+          state,
+          deviceName,
+          existing?.started_at || now,
+          now,
+          shouldLogHistory ? now : existing?.last_history_at || 0,
+          shouldLogHistory ? 1 : 0
+        );
+    }
+
+    return {
+      sessionId: sid,
+      state,
+      progress,
+      nextUp,
+      recordedAt: now,
+    };
+  }
+
+  listActiveSessions({ profileId, ttlMs = 45_000 } = {}) {
+    const cutoff = Date.now() - ttlMs;
+    // Prune stale sessions older than 5 minutes so the table stays tiny
+    this.db.prepare(`DELETE FROM active_playback_sessions WHERE last_heartbeat_at < ?`).run(Date.now() - 300_000);
+    if (profileId) {
+      return this.db
+        .prepare(
+          `SELECT * FROM active_playback_sessions
+           WHERE profile_id = ? AND last_heartbeat_at >= ?
+           ORDER BY last_heartbeat_at DESC`
+        )
+        .all(profileId, cutoff);
+    }
+    return this.db
+      .prepare(
+        `SELECT * FROM active_playback_sessions
+         WHERE last_heartbeat_at >= ?
+         ORDER BY last_heartbeat_at DESC`
+      )
+      .all(cutoff);
   }
 
   getProgress(contentId, { profileId = "default", season = 0, episode = 0 } = {}) {
@@ -145,6 +331,48 @@ export class CompanionDB {
     );
   }
 
+  getSeriesProgress(contentId, { profileId = "default" } = {}) {
+    const episodes = this.db
+      .prepare(
+        `SELECT * FROM watch_progress
+         WHERE profile_id = ? AND content_id = ?
+         ORDER BY season ASC, episode ASC`
+      )
+      .all(profileId, contentId);
+
+    const latestByTime = [...episodes].sort((a, b) => b.updated_at - a.updated_at)[0] || null;
+    const inProgress = [...episodes]
+      .filter((ep) => !ep.completed)
+      .sort((a, b) => b.updated_at - a.updated_at)[0] || null;
+
+    let resumeTarget = inProgress;
+    if (!resumeTarget && latestByTime && latestByTime.completed && latestByTime.season > 0) {
+      resumeTarget = {
+        content_id: contentId,
+        content_type: "series",
+        title: latestByTime.title,
+        poster: latestByTime.poster,
+        season: latestByTime.season,
+        episode: latestByTime.episode + 1,
+        episode_title: "",
+        position_sec: 0,
+        duration_sec: 0,
+        completed: 0,
+        inferred_next_up: true,
+      };
+    }
+
+    return {
+      contentId,
+      profileId,
+      episodeCount: episodes.length,
+      completedCount: episodes.filter((e) => e.completed).length,
+      latestWatched: latestByTime,
+      resumeTarget,
+      episodes,
+    };
+  }
+
   listProgress({ profileId = "default", includeCompleted = false, limit = 50 } = {}) {
     if (includeCompleted) {
       return this.db
@@ -156,14 +384,22 @@ export class CompanionDB {
         )
         .all(profileId, limit);
     }
+    // For Continue Watching / Up Next: return most recent incomplete entry per content_id
     return this.db
       .prepare(
-        `SELECT * FROM watch_progress
-         WHERE profile_id = ? AND completed = 0
-         ORDER BY updated_at DESC
+        `SELECT wp.* FROM watch_progress wp
+         INNER JOIN (
+           SELECT content_id, MAX(updated_at) AS max_updated
+           FROM watch_progress
+           WHERE profile_id = ? AND completed = 0
+           GROUP BY content_id
+         ) latest
+           ON wp.content_id = latest.content_id AND wp.updated_at = latest.max_updated
+         WHERE wp.profile_id = ? AND wp.completed = 0
+         ORDER BY wp.updated_at DESC
          LIMIT ?`
       )
-      .all(profileId, limit);
+      .all(profileId, profileId, limit);
   }
 
   deleteProgress(contentId, { profileId = "default", season, episode } = {}) {
