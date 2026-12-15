@@ -603,7 +603,7 @@ app.get("/api/profiles/avatars", async (req, res) => {
 });
 
 const DAVE_TV_IPS = new Set(["192.168.1.252"]);
-const MOM_ONLY_TV_IPS = new Set(["192.168.1.230"]);
+const MOM_ONLY_TV_IPS = new Set(["192.168.1.230", "192.168.1.231"]);
 
 function filterProfilesForClient(req, list) {
   const ip = String(req.headers["x-forwarded-for"] || req.socket?.remoteAddress || "")
